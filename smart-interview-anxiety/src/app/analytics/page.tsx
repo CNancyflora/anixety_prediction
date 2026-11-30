@@ -14,6 +14,10 @@ import {
 import Sidebar from "@/components/Sidebar";
 import Link from "next/link";
 import { cn } from "@/lib/utils";
+import { auth } from "@/lib/firebase";
+import { onAuthStateChanged } from "firebase/auth";
+import { subscribeInterviews } from "@/lib/storage";
+import type { InterviewSession } from "@/types";
 
 /* ── Types ── */
 interface HistoryEntry {
@@ -205,15 +209,53 @@ export default function AnalyticsPage() {
   const [activeChart, setActiveChart] = useState<"confidence" | "stress" | "voice" | "eye" | "comm">("confidence");
 
   useEffect(() => {
-    const raw = localStorage.getItem("calmhire_history");
-    if (raw) {
-      const parsed: HistoryEntry[] = JSON.parse(raw);
-      const mockOnly = parsed.filter(e => e.type.startsWith("Mock Interview"));
-      if (mockOnly.length > 0) {
-        setStats(deriveStats(parsed));
+    let unsubInterviews: (() => void) | null = null;
+    const unsubAuth = onAuthStateChanged(auth, (user) => {
+      if (!user) {
+        setStats(null);
+        setLoading(false);
+        return;
       }
-    }
-    setLoading(false);
+
+      unsubInterviews?.();
+      unsubInterviews = subscribeInterviews(user.uid, (sessions) => {
+        const entries: HistoryEntry[] = sessions.map((s, i) => {
+          const dur = Math.round(
+            (new Date(s.completedAt).getTime() - new Date(s.startedAt).getTime()) / 1000
+          );
+          const conf = s.componentScores?.speakingConfidence ?? 0;
+          const stress = s.overallScore !== null ? Math.max(0, 100 - s.overallScore) : 50;
+          const overall = s.overallScore ?? 0;
+          const anxiety = overall >= 70 ? "Low" : overall >= 40 ? "Medium" : "High";
+          return {
+            id: i,
+            date: s.completedAt,
+            time: new Date(s.completedAt).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }),
+            type: `Mock Interview - ${s.type}`,
+            anxiety,
+            confidence: conf,
+            stress,
+            voiceClarity: s.componentScores?.voiceClarity ?? undefined,
+            eyeContact: undefined,
+            communication: s.componentScores?.communication ?? undefined,
+            duration: `${Math.floor(dur / 60)}m ${dur % 60}s`,
+          };
+        });
+
+        const mockOnly = entries.filter(e => e.type.startsWith("Mock Interview"));
+        if (mockOnly.length > 0) {
+          setStats(deriveStats(entries));
+        } else {
+          setStats(null);
+        }
+        setLoading(false);
+      });
+    });
+
+    return () => {
+      unsubAuth();
+      unsubInterviews?.();
+    };
   }, []);
 
   const chartConfig: Record<string, { color: string; label: string }> = {

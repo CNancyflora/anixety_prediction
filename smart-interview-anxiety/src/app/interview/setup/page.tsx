@@ -6,11 +6,50 @@ import { useEffect, useRef, useState } from "react";
 import { onAuthStateChanged } from "firebase/auth";
 import { auth } from "@/lib/firebase";
 import { selectQuestions } from "@/lib/questions";
-import { AudioAnalyzer, computeAudioMetrics, computeTranscriptMetrics, mergeMetrics, computeComponentScores, computeOverallScore, generateFeedback, createSpeechRecognizer, isSpeechRecognitionAvailable } from "@/lib/speechAnalysis";
+import { AudioAnalyzer, computeAudioMetrics, computeTranscriptMetrics, mergeMetrics, computeComponentScores, computeOverallScore, generateFeedback, createSpeechRecognizer, isSpeechRecognitionAvailable, getPhysicalAudioStream, type AudioDebugState } from "@/lib/speechAnalysis";
 import { saveInterview, newId, loadProfile } from "@/lib/storage";
 import type { InterviewType, Difficulty, InterviewQuestion, InterviewResponse, SpeechMetrics } from "@/types";
 
 type Stage = "setup" | "permissions" | "active" | "processing" | "done";
+
+function VadDebugPanel({ debug }: { debug: AudioDebugState | null }) {
+  if (!debug) return null;
+  return (
+    <div style={{
+      marginTop: 12,
+      padding: 12,
+      background: "#0d1b2a",
+      borderRadius: 8,
+      border: "1px solid #1e3a5f",
+      fontFamily: "monospace",
+      fontSize: 12,
+      color: "#e0e6ed"
+    }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8, borderBottom: "1px solid #1e3a5f", paddingBottom: 4 }}>
+        <span style={{ fontWeight: 700, color: "#60a5fa" }}>⚙️ VAD Live Diagnostics</span>
+        <span style={{
+          padding: "2px 6px",
+          borderRadius: 4,
+          fontSize: 10,
+          fontWeight: 700,
+          background: debug.isSpeechActive ? "#15803d" : "#334155",
+          color: "#ffffff"
+        }}>
+          {debug.isSpeechActive ? "VOICE ACTIVE" : "SILENCE"}
+        </span>
+      </div>
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "6px 16px" }}>
+        <div><span style={{ color: "#94a3b8" }}>Microphone:</span> <span style={{ color: debug.micTrackLive ? "#4ade80" : "#f87171" }}>{debug.micTrackLive ? "Connected (Live)" : "Offline / Inactive"}</span></div>
+        <div><span style={{ color: "#94a3b8" }}>AudioContext:</span> <span style={{ color: debug.audioContextState === 'running' ? "#4ade80" : "#facc15" }}>{debug.audioContextState}</span></div>
+        <div><span style={{ color: "#94a3b8" }}>Current RMS:</span> <span style={{ fontWeight: 700 }}>{debug.currentRms.toFixed(4)}</span></div>
+        <div><span style={{ color: "#94a3b8" }}>Noise Floor:</span> <span>{debug.noiseFloor.toFixed(4)}</span></div>
+        <div><span style={{ color: "#94a3b8" }}>Speech Threshold:</span> <span style={{ color: "#38bdf8" }}>{debug.speechThreshold.toFixed(4)}</span></div>
+        <div><span style={{ color: "#94a3b8" }}>Speech Duration:</span> <span style={{ fontWeight: 700, color: "#4ade80" }}>{debug.speechDuration.toFixed(1)}s</span></div>
+        <div><span style={{ color: "#94a3b8" }}>Speech Segments:</span> <span>{debug.segmentCount}</span></div>
+      </div>
+    </div>
+  );
+}
 
 export default function InterviewSetupPage() {
   const router = useRouter();
@@ -24,10 +63,13 @@ export default function InterviewSetupPage() {
   const [micStatus, setMicStatus] = useState<"pending" | "ready" | "denied" | "not_found" | "in_use">("pending");
   const [permError, setPermError] = useState("");
   const [stream, setStream] = useState<MediaStream | null>(null);
-  
+
   const [micTested, setMicTested] = useState(false);
   const [testingMic, setTestingMic] = useState(false);
   const [micTestResult, setMicTestResult] = useState<"none" | "detected" | "not_detected">("none");
+  const [debugOpen, setDebugOpen] = useState(false);
+  const [debugState, setDebugState] = useState<AudioDebugState | null>(null);
+  const [testRemaining, setTestRemaining] = useState(3);
 
   // Interview state
   const [questions, setQuestions] = useState<InterviewQuestion[]>([]);
@@ -71,7 +113,7 @@ export default function InterviewSetupPage() {
       video.autoplay = true;
       video.playsInline = true;
       video.muted = true;
-      
+
       video.onloadedmetadata = () => {
         if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
           video.play().then(() => {
@@ -87,19 +129,12 @@ export default function InterviewSetupPage() {
   const checkPermissions = async () => {
     setPermError(""); setCamStatus("requesting"); setMicStatus("pending");
     setStage("permissions");
-    
+
     try {
-      const s = await navigator.mediaDevices.getUserMedia({ 
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true
-          }, 
-          video: true 
-      });
+      const s = await getPhysicalAudioStream({ video: true });
       streamRef.current = s;
       setStream(s);
-      
+
       const audioTracks = s.getAudioTracks();
       if (audioTracks.length > 0 && audioTracks[0].enabled && audioTracks[0].readyState === "live") {
         setMicStatus("ready");
@@ -128,22 +163,49 @@ export default function InterviewSetupPage() {
     if (!streamRef.current) return;
     setTestingMic(true);
     setMicTestResult("none");
-    const analyzer = new AudioAnalyzer();
-    await analyzer.connect(streamRef.current);
-    await analyzer.calibrate(500);
-    analyzer.startRecording();
-    
-    setTimeout(() => {
-      const { samples, duration, noiseFloor } = analyzer.stop();
-      const metrics = computeAudioMetrics(samples, duration, noiseFloor);
-      if (metrics.speechDuration && metrics.speechDuration > 0) {
-        setMicTestResult("detected");
-        setMicTested(true);
-      } else {
-        setMicTestResult("not_detected");
-      }
+    setTestRemaining(3.5);
+
+    const AudioCtx = typeof window !== 'undefined' ? (window.AudioContext || (window as any).webkitAudioContext) : null;
+    const userCtx = AudioCtx ? new AudioCtx() : undefined;
+    userCtx?.resume().catch(() => { });
+
+    try {
+      const analyzer = new AudioAnalyzer();
+      await analyzer.connect(streamRef.current, userCtx);
+      await analyzer.calibrate(600);
+      analyzer.startRecording();
+      analyzerRef.current = analyzer;
+
+      const startTime = Date.now();
+      const testInterval = setInterval(() => {
+        const elapsedSec = (Date.now() - startTime) / 1000;
+        setTestRemaining(Math.max(0, Math.round((3.5 - elapsedSec) * 10) / 10));
+        const dbg = analyzer.getDebugState();
+        setDebugState(dbg);
+        setVolume(analyzer.getCurrentVolume());
+      }, 100);
+
+      setTimeout(() => {
+        clearInterval(testInterval);
+        const { samples, duration, noiseFloor } = analyzer.stop();
+        const metrics = computeAudioMetrics(samples, duration, noiseFloor);
+        const finalDbg = analyzer.getDebugState();
+        setDebugState(finalDbg);
+        setVolume(0);
+
+        if (metrics.speechDuration && metrics.speechDuration >= 0.5) {
+          setMicTestResult("detected");
+          setMicTested(true);
+        } else {
+          setMicTestResult("not_detected");
+        }
+        setTestingMic(false);
+      }, 3500);
+    } catch (e) {
+      console.error("Mic test error:", e);
       setTestingMic(false);
-    }, 3000);
+      setMicTestResult("not_detected");
+    }
   };
 
   const startInterview = async () => {
@@ -156,10 +218,14 @@ export default function InterviewSetupPage() {
     setSpeechStarted(false); setSpeechStartTime(null);
     transcriptRef.current = "";
 
+    const AudioCtx = typeof window !== 'undefined' ? (window.AudioContext || (window as any).webkitAudioContext) : null;
+    const userCtx = AudioCtx ? new AudioCtx() : undefined;
+    userCtx?.resume().catch(() => { });
+
     // Start audio analyzer
     if (streamRef.current) {
       const analyzer = new AudioAnalyzer();
-      await analyzer.connect(streamRef.current);
+      await analyzer.connect(streamRef.current, userCtx);
       await analyzer.calibrate(1000); // 1s ambient noise calibration
       analyzerRef.current = analyzer;
       analyzer.startRecording();
@@ -180,14 +246,19 @@ export default function InterviewSetupPage() {
     }
 
     timerRef.current = setInterval(() => {
-      const vol = analyzerRef.current?.getCurrentVolume() ?? 0;
-      setVolume(vol);
-      setElapsed(e => e + 1);
-      // Detect speech start (first time volume goes above threshold)
-      if (!speechStarted && vol > 20) {
-        setSpeechStarted(true);
-        setSpeechStartTime(Date.now());
+      if (analyzerRef.current) {
+        const dbg = analyzerRef.current.getDebugState();
+        setDebugState(dbg);
+        const vol = analyzerRef.current.getCurrentVolume();
+        setVolume(vol);
+
+        // Detect speech start (when speech frame or voice activity is first detected)
+        if (!speechStarted && dbg.isSpeechActive) {
+          setSpeechStarted(true);
+          setSpeechStartTime(Date.now());
+        }
       }
+      setElapsed(e => e + 1);
     }, 1000);
 
     setStage("active");
@@ -341,13 +412,13 @@ export default function InterviewSetupPage() {
                     {camStatus === "ready" ? "✓" : camStatus === "requesting" ? "…" : "✗"}
                   </div>
                   <span style={{ fontSize: 14 }}>
-                    {camStatus === "ready" ? "Camera ready" : 
-                     camStatus === "requesting" ? "Requesting camera access..." : 
-                     camStatus === "denied" ? "Camera access denied" :
-                     camStatus === "not_found" ? "No camera detected" :
-                     camStatus === "in_use" ? "Camera unavailable" :
-                     camStatus === "black" ? "Camera preview unavailable" :
-                     "Camera permission required"}
+                    {camStatus === "ready" ? "Camera ready" :
+                      camStatus === "requesting" ? "Requesting camera access..." :
+                        camStatus === "denied" ? "Camera access denied" :
+                          camStatus === "not_found" ? "No camera detected" :
+                            camStatus === "in_use" ? "Camera unavailable" :
+                              camStatus === "black" ? "Camera preview unavailable" :
+                                "Camera permission required"}
                   </span>
                 </div>
                 <div className="checklist-item">
@@ -355,15 +426,15 @@ export default function InterviewSetupPage() {
                     {micStatus === "ready" ? "✓" : micStatus === "pending" ? "…" : "✗"}
                   </div>
                   <span style={{ fontSize: 14 }}>
-                    {micStatus === "ready" ? "Microphone ready" : 
-                     micStatus === "pending" ? "Microphone permission required" : "Microphone access denied"}
+                    {micStatus === "ready" ? "Microphone ready" :
+                      micStatus === "pending" ? "Microphone permission required" : "Microphone access denied"}
                   </span>
                 </div>
               </div>
 
               <div style={{ borderRadius: 10, overflow: "hidden", background: "#000", marginBottom: 20, height: 240, position: "relative" }}>
                 <video ref={videoRef} autoPlay muted playsInline style={{ width: "100%", height: "100%", objectFit: "cover", display: camStatus === "ready" ? "block" : "none" }} />
-                
+
                 {camStatus !== "ready" && (
                   <div style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", color: "#fff", padding: 20, textAlign: "center", fontSize: 14 }}>
                     {camStatus === "requesting" && "Requesting camera access..."}
@@ -387,23 +458,48 @@ export default function InterviewSetupPage() {
               )}
 
               {camStatus === "ready" && micStatus === "ready" && (
-                <div style={{ marginBottom: 20, padding: 16, background: "var(--bg)", borderRadius: 8 }}>
-                  <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 8 }}>Microphone Test</div>
-                  <div style={{ fontSize: 13, color: "var(--text-2)", marginBottom: 12 }}>Please say a short sentence.</div>
-                  
+                <div style={{ marginBottom: 20, padding: 16, background: "var(--bg)", borderRadius: 8, border: "1px solid var(--border)" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                    <div style={{ fontSize: 14, fontWeight: 600 }}>Microphone Speech Test</div>
+                    <button
+                      type="button"
+                      onClick={() => setDebugOpen(!debugOpen)}
+                      style={{ background: "none", border: "none", color: "var(--blue)", fontSize: 12, cursor: "pointer" }}
+                    >
+                      {debugOpen ? "Hide Diagnostics ▴" : "⚙️ VAD Diagnostics ▾"}
+                    </button>
+                  </div>
+                  <div style={{ fontSize: 13, color: "var(--text-2)", marginBottom: 12 }}>
+                    Please say a short sentence (e.g. <em>&quot;Hello, testing my microphone&quot;</em>) to ensure accurate speech detection.
+                  </div>
+
                   {micTestResult === "detected" && (
-                    <div style={{ color: "var(--green)", fontSize: 14, fontWeight: 600, marginBottom: 12 }}>✓ Speech detected. Your microphone is working.</div>
+                    <div style={{ color: "var(--green)", fontSize: 14, fontWeight: 600, marginBottom: 12, display: "flex", alignItems: "center", gap: 6 }}>
+                      <span>✓ Speech detected! Your microphone is working well.</span>
+                    </div>
                   )}
                   {micTestResult === "not_detected" && (
-                    <div style={{ color: "var(--red)", fontSize: 14, fontWeight: 600, marginBottom: 12 }}>No speech detected. Please try again.</div>
+                    <div style={{ color: "var(--red)", fontSize: 14, fontWeight: 600, marginBottom: 12 }}>
+                      No speech detected. Please speak louder or check your microphone settings.
+                    </div>
                   )}
 
-                  {!testingMic && micTestResult !== "detected" && (
-                    <button className="btn btn-outline btn-sm" onClick={runMicTest}>Start Test</button>
+                  {testingMic ? (
+                    <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px 12px", background: "rgba(37,99,235,0.08)", borderRadius: 6, marginBottom: 8 }}>
+                      <div className="rec-dot" style={{ background: "var(--blue)" }} />
+                      <div style={{ fontSize: 13, color: "var(--blue)", fontWeight: 600 }}>
+                        Listening... Please speak now ({testRemaining.toFixed(1)}s remaining)
+                      </div>
+                    </div>
+                  ) : (
+                    <div style={{ display: "flex", gap: 10 }}>
+                      <button className="btn btn-outline btn-sm" onClick={runMicTest}>
+                        {micTestResult === "detected" ? "Test Again" : "Start Voice Test"}
+                      </button>
+                    </div>
                   )}
-                  {testingMic && (
-                     <div style={{ fontSize: 13, color: "var(--blue)" }}>Listening for 3 seconds...</div>
-                  )}
+
+                  {debugOpen && <VadDebugPanel debug={debugState} />}
                 </div>
               )}
 
@@ -443,11 +539,21 @@ export default function InterviewSetupPage() {
                 <video ref={videoRef} autoPlay muted playsInline style={{ width: "100%", height: "100%", objectFit: "cover" }} />
               </div>
             )}
-            <div style={{ height: 36, background: "var(--bg)", borderRadius: 8, display: "flex", alignItems: "center", padding: "0 8px", gap: 2, marginBottom: 16 }}>
+            <div style={{ height: 36, background: "var(--bg)", borderRadius: 8, display: "flex", alignItems: "center", padding: "0 8px", gap: 2, marginBottom: 12 }}>
               {Array.from({ length: 24 }).map((_, i) => (
                 <div key={i} style={{ width: 4, borderRadius: 2, background: "var(--blue-light)", height: `${Math.max(3, (volume / 255) * 28 * (0.3 + Math.random() * 0.7))}px`, transition: "height 0.12s" }} />
               ))}
             </div>
+            <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 12 }}>
+              <button
+                type="button"
+                onClick={() => setDebugOpen(!debugOpen)}
+                style={{ background: "none", border: "none", color: "var(--text-3)", fontSize: 11, cursor: "pointer" }}
+              >
+                {debugOpen ? "Hide VAD Diagnostics ▴" : "⚙️ VAD Diagnostics ▾"}
+              </button>
+            </div>
+            {debugOpen && <div style={{ marginBottom: 16 }}><VadDebugPanel debug={debugState} /></div>}
             {!speechStarted && <div className="alert alert-info" style={{ marginBottom: 16 }}>
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}><circle cx="12" cy="12" r="10" /><line x1="12" y1="16" x2="12" y2="12" /><line x1="12" y1="8" x2="12.01" y2="8" /></svg>
               Take a moment to think, then start speaking. Response time is being measured.

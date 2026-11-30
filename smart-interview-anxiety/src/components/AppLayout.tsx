@@ -4,6 +4,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { signOut, onAuthStateChanged, User } from "firebase/auth";
 import { auth } from "@/lib/firebase";
+import { clearAllCache } from "@/lib/storage";
 
 const NAV = [
   {
@@ -41,23 +42,40 @@ const NAV = [
 export default function AppLayout({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
+  // Three explicit states:
+  //   "checking"       — Firebase has not yet resolved auth state
+  //   "authenticated"  — Firebase confirmed a valid user this session
+  //   "unauthenticated"— Firebase confirmed no user
+  const [authStatus, setAuthStatus] = useState<"checking" | "authenticated" | "unauthenticated">("checking");
   const [user, setUser] = useState<User | null>(null);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (u) => {
-      if (!u) router.replace("/login");
-      else setUser(u);
+      if (u) {
+        setUser(u);
+        setAuthStatus("authenticated");
+      } else {
+        setUser(null);
+        setAuthStatus("unauthenticated");
+        router.replace("/login");
+      }
     });
     return unsub;
   }, [router]);
 
   const handleLogout = async () => {
-    await signOut(auth);
-    localStorage.removeItem("ch_profile");
+    setUser(null);
+    setAuthStatus("unauthenticated");
+    try {
+      await signOut(auth);
+    } catch {}
+    clearAllCache();
     router.replace("/login");
   };
 
-  if (!user) return (
+  // Show spinner while Firebase determines auth state
+  // NEVER render protected content until auth is confirmed
+  if (authStatus === "checking" || authStatus === "unauthenticated") return (
     <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center" }}>
       <div className="spinner spinner-lg" />
     </div>
@@ -93,10 +111,10 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
         <div className="sidebar-footer">
           <div style={{ padding: "8px 10px", marginBottom: 4 }}>
             <div style={{ fontSize: 13, fontWeight: 600, color: "#fff", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              {user.displayName || user.email?.split("@")[0] || "User"}
+              {user?.displayName || user?.email?.split("@")[0] || "User"}
             </div>
             <div style={{ fontSize: 11, color: "rgba(255,255,255,0.4)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              {user.email}
+              {user?.email}
             </div>
           </div>
           <button onClick={handleLogout} className="nav-item" style={{ border: "none", background: "none", width: "100%", textAlign: "left", cursor: "pointer" }}>

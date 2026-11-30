@@ -2,9 +2,9 @@
 import AppLayout from "@/components/AppLayout";
 import Link from "next/link";
 import { useEffect, useState } from "react";
-import { auth, db } from "@/lib/firebase";
+import { auth } from "@/lib/firebase";
 import { onAuthStateChanged } from "firebase/auth";
-import { collection, query, orderBy, getDocs } from "firebase/firestore";
+import { subscribeInterviews } from "@/lib/storage";
 import type { InterviewSession } from "@/types";
 
 export default function HistoryPage() {
@@ -12,29 +12,24 @@ export default function HistoryPage() {
   const [loaded, setLoaded] = useState(false);
 
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (user) => {
+    let unsubInterviews: (() => void) | null = null;
+    const unsubAuth = onAuthStateChanged(auth, (user) => {
       if (user) {
-        try {
-          const q = query(
-            collection(db, "users", user.uid, "interviews"),
-            orderBy("createdAt", "desc")
-          );
-          const snap = await getDocs(q);
-          const data = snap.docs.map(doc => doc.data() as InterviewSession);
+        unsubInterviews?.();
+        unsubInterviews = subscribeInterviews(user.uid, (data) => {
           setInterviews(data);
-        } catch (e) {
-          console.error("Failed to fetch interview history:", e);
-          setInterviews([]);
-        } finally {
           setLoaded(true);
-        }
+        });
       } else {
         setInterviews([]);
         setLoaded(true);
       }
     });
 
-    return () => unsub();
+    return () => {
+      unsubAuth();
+      unsubInterviews?.();
+    };
   }, []);
 
   if (!loaded) return <AppLayout><div className="page-wrap"><div style={{ display: "flex", justifyContent: "center", paddingTop: 60 }}><div className="spinner spinner-lg" /></div></div></AppLayout>;

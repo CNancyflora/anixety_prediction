@@ -5,201 +5,545 @@ const PAUSE_GAP = 0.8;          // seconds of silence = pause
 const LONG_PAUSE_GAP = 2.0;     // seconds = long pause
 
 // ── Audio level sampling ─────────────────────────────────
+export interface AudioSample {
+  time: number;
+  rms: number;
+  peak?: number;
+  zcr?: number;
+  voiceEnergy?: number;
+}
+
+export interface AudioDebugState {
+  micConnected: boolean;
+  micTrackLive: boolean;
+  audioContextState: string;
+  currentRms: number;
+  noiseFloor: number;
+  speechThreshold: number;
+  isSpeechActive: boolean;
+  speechDuration: number;
+  segmentCount: number;
+}
+
 export class AudioAnalyzer {
   private ctx: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
-  private samples: { time: number; rms: number }[] = [];
-  private animId = 0;
+  private processor: ScriptProcessorNode | null = null;
+  private source: MediaStreamAudioSourceNode | null = null;
+  private preamp: GainNode | null = null;
+  private silenceGain: GainNode | null = null;
+  private audioTrack: MediaStreamTrack | null = null;
+  private samples: AudioSample[] = [];
+  private sampleIntervalId: any = null;
   private startTime = 0;
-  public noiseFloor = 15;
+  private realStartTime = 0;
+  private isRecording = false;
+  private lastPcmRms = 0;
+  public noiseFloor = 0.001; // Normalized float RMS noise floor
+  public speechThreshold = 0.002;
+  private livePeak = 0.004;
+  private liveInSpeech = false;
+  private liveOnsetAccum = 0;
+  private liveSilenceAccum = 0;
+  private liveSpeechDuration = 0;
+  private liveSegmentCount = 0;
 
-  async connect(stream: MediaStream) {
-    this.ctx = new AudioContext();
-    if (this.ctx.state === 'suspended') {
-      await this.ctx.resume();
+  async connect(stream: MediaStream, userCtx?: AudioContext | null) {
+    if (!stream) {
+      throw new Error("No media stream provided");
     }
-    const source = this.ctx.createMediaStreamSource(stream);
+    const audioTracks = stream.getAudioTracks();
+    if (audioTracks.length === 0) {
+      throw new Error("No audio tracks found in microphone stream");
+    }
+    const track = audioTracks[0];
+    if (!track.enabled) {
+      track.enabled = true;
+    }
+    this.audioTrack = track;
+
+    if (userCtx) {
+      this.ctx = userCtx;
+    } else {
+      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      if (!AudioCtx) {
+        throw new Error("Web Audio API is not supported in this browser");
+      }
+      this.ctx = new AudioCtx();
+    }
+
+    if (this.ctx.state === 'suspended') {
+      try {
+        await this.ctx.resume();
+      } catch (e) {
+        console.warn("AudioContext resume pending user gesture:", e);
+      }
+    }
+
+    this.source = this.ctx.createMediaStreamSource(stream);
+
+    // 3.0x digital preamp to normalize low-gain Windows laptop digital microphones
+    this.preamp = this.ctx.createGain();
+    this.preamp.gain.value = 3.0;
+    this.source.connect(this.preamp);
+
     this.analyser = this.ctx.createAnalyser();
-    this.analyser.fftSize = 512; // better resolution
-    this.analyser.smoothingTimeConstant = 0.5; // faster response to transients
-    source.connect(this.analyser);
-  }
-  
-  async calibrate(durationMs: number = 1000): Promise<number> {
-    return new Promise((resolve) => {
-      let tempSamples: number[] = [];
-      const interval = setInterval(() => {
-        if (!this.analyser || !this.ctx) return;
-        const data = new Uint8Array(this.analyser.frequencyBinCount);
-        this.analyser.getByteFrequencyData(data);
-        
-        // Isolate speech frequencies (approx 300Hz to 3000Hz)
-        const hzPerBin = (this.ctx.sampleRate / 2) / this.analyser.frequencyBinCount;
-        const startBin = Math.floor(300 / hzPerBin);
-        const endBin = Math.ceil(3000 / hzPerBin);
-        
+    this.analyser.fftSize = 1024;
+    this.analyser.smoothingTimeConstant = 0.2; // fast response to speech transients
+    this.preamp.connect(this.analyser);
+
+    // Muted gain sink connected to destination.
+    // In Chromium/Edge, MediaStreamAudioSourceNode and AnalyserNode must be rooted
+    // into destination to ensure the OS audio pull rendering thread stays active.
+    this.silenceGain = this.ctx.createGain();
+    this.silenceGain.gain.value = 0;
+    this.analyser.connect(this.silenceGain);
+    this.silenceGain.connect(this.ctx.destination);
+
+    // Hardware PCM direct buffer capture via ScriptProcessorNode
+    // This receives real audio buffers straight from the native OS audio thread
+    try {
+      this.processor = this.ctx.createScriptProcessor(2048, 1, 1);
+      this.processor.onaudioprocess = (e) => {
+        const input = e.inputBuffer.getChannelData(0);
+        let sumSq = 0;
         let sum = 0;
-        let count = 0;
-        for (let i = startBin; i < endBin && i < data.length; i++) {
-          sum += data[i] * data[i];
-          count++;
+        const len = input.length;
+        for (let i = 0; i < len; i++) sum += input[i];
+        const mean = sum / len;
+        for (let i = 0; i < len; i++) {
+          const val = input[i] - mean;
+          sumSq += val * val;
         }
-        
-        const rms = count > 0 ? Math.sqrt(sum / count) : 0;
-        tempSamples.push(rms);
-      }, 50);
+        const pcmRms = Math.sqrt(sumSq / len);
+        if (pcmRms > 0) {
+          this.lastPcmRms = pcmRms;
+        }
+      };
+      this.source.connect(this.processor);
+      this.processor.connect(this.silenceGain);
+    } catch (e) {
+      console.warn("ScriptProcessor fallback warning:", e);
+    }
+
+    // Pin to window to avoid Chromium V8 prematurely garbage collecting the MediaStreamAudioSourceNode
+    if (typeof window !== 'undefined') {
+      (window as any).__calmhire_source = this.source;
+      (window as any).__calmhire_ctx = this.ctx;
+      (window as any).__calmhire_processor = this.processor;
+    }
+  }
+
+  private measureFrame(): { rms: number; peak: number; zcr: number; voiceEnergy: number } {
+    if (!this.analyser || !this.ctx) return { rms: this.lastPcmRms, peak: 0, zcr: 0, voiceEnergy: 0 };
+
+    if (this.ctx.state === 'suspended') {
+      this.ctx.resume().catch(() => { });
+    }
+
+    const bufferLength = this.analyser.fftSize;
+    const timeData = new Float32Array(bufferLength);
+
+    let hasFloatData = false;
+    if (typeof this.analyser.getFloatTimeDomainData === 'function') {
+      this.analyser.getFloatTimeDomainData(timeData);
+      for (let i = 0; i < bufferLength; i++) {
+        if (timeData[i] !== 0) {
+          hasFloatData = true;
+          break;
+        }
+      }
+    }
+
+    if (!hasFloatData) {
+      const byteData = new Uint8Array(bufferLength);
+      this.analyser.getByteTimeDomainData(byteData);
+      for (let i = 0; i < bufferLength; i++) {
+        timeData[i] = (byteData[i] - 128) / 128.0;
+      }
+    }
+
+    // DC offset removal: calculate mean
+    let sum = 0;
+    for (let i = 0; i < bufferLength; i++) {
+      sum += timeData[i];
+    }
+    const mean = sum / bufferLength;
+
+    // True physical RMS, peak amplitude, and zero-crossing rate calculation
+    let sumSq = 0;
+    let peak = 0;
+    let zeroCrossings = 0;
+    for (let i = 0; i < bufferLength; i++) {
+      const val = timeData[i] - mean;
+      sumSq += val * val;
+      const absVal = Math.abs(val);
+      if (absVal > peak) peak = absVal;
+      if (i > 0) {
+        const prevVal = timeData[i - 1] - mean;
+        if ((val >= 0 && prevVal < 0) || (val < 0 && prevVal >= 0)) {
+          zeroCrossings++;
+        }
+      }
+    }
+    const analyserRms = Math.sqrt(sumSq / bufferLength);
+    const zcr = zeroCrossings / bufferLength;
+
+    // Human vocal frequency band analysis (300Hz - 3400Hz)
+    const freqData = new Uint8Array(this.analyser.frequencyBinCount);
+    this.analyser.getByteFrequencyData(freqData);
+    const sampleRate = this.ctx.sampleRate || 44100;
+    const hzPerBin = (sampleRate / 2) / this.analyser.frequencyBinCount;
+    const startBin = Math.max(0, Math.floor(300 / hzPerBin));
+    const endBin = Math.min(freqData.length, Math.ceil(3400 / hzPerBin));
+
+    let voiceFreqSum = 0;
+    let voiceFreqCount = 0;
+    for (let i = startBin; i < endBin; i++) {
+      voiceFreqSum += freqData[i];
+      voiceFreqCount++;
+    }
+    const voiceEnergy = voiceFreqCount > 0 ? voiceFreqSum / voiceFreqCount : 0;
+
+    // Use maximum of AnalyserNode and direct PCM buffer to eliminate zero-read browser quirks
+    const rms = Math.max(analyserRms, this.lastPcmRms);
+
+    return { rms, peak, zcr, voiceEnergy };
+  }
+
+  async calibrate(durationMs: number = 800): Promise<number> {
+    return new Promise((resolve) => {
+      const tempSamples: number[] = [];
+      const interval = setInterval(() => {
+        const frame = this.measureFrame();
+        tempSamples.push(frame.rms);
+      }, 25);
 
       setTimeout(() => {
         clearInterval(interval);
-        // Sort to ignore sudden loud spikes during calibration
         tempSamples.sort((a, b) => a - b);
-        const validSamples = tempSamples.slice(0, Math.floor(tempSamples.length * 0.8)); // take bottom 80%
-        const avgNoise = validSamples.length > 0 ? validSamples.reduce((a, b) => a + b, 0) / validSamples.length : 5;
-        this.noiseFloor = Math.max(5, avgNoise + 5); // higher minimum floor and margin
+        const validSamples = tempSamples.slice(0, Math.max(1, Math.floor(tempSamples.length * 0.70)));
+        const avgNoise = validSamples.length > 0 ? validSamples.reduce((a, b) => a + b, 0) / validSamples.length : 0.001;
+
+        this.noiseFloor = Math.max(0.0005, Math.min(0.025, avgNoise));
+        this.speechThreshold = this.noiseFloor + Math.max(0.0008, this.noiseFloor * 0.60);
+        this.livePeak = this.speechThreshold * 2.5;
         resolve(this.noiseFloor);
       }, durationMs);
     });
   }
-  
+
   startRecording() {
     if (this.ctx?.state === 'suspended') {
-      this.ctx.resume();
+      this.ctx.resume().catch(() => { });
     }
-    this.startTime = Date.now();
+    this.startTime = this.ctx ? this.ctx.currentTime : (Date.now() / 1000);
+    this.realStartTime = Date.now();
     this.samples = [];
-    this.tick();
+    this.isRecording = true;
+    this.liveInSpeech = false;
+    this.liveOnsetAccum = 0;
+    this.liveSilenceAccum = 0;
+    this.liveSpeechDuration = 0;
+    this.liveSegmentCount = 0;
+
+    // Fixed 25ms sampling interval (40 frames per second) for uniform, high-accuracy VAD
+    this.sampleIntervalId = setInterval(() => {
+      this.captureSample();
+    }, 25);
   }
 
-  private tick = () => {
-    if (!this.analyser || !this.ctx) return;
-    const data = new Uint8Array(this.analyser.frequencyBinCount);
-    this.analyser.getByteFrequencyData(data);
-    
-    const hzPerBin = (this.ctx.sampleRate / 2) / this.analyser.frequencyBinCount;
-    const startBin = Math.floor(300 / hzPerBin);
-    const endBin = Math.ceil(3000 / hzPerBin);
-    
-    let sum = 0;
-    let count = 0;
-    for (let i = startBin; i < endBin && i < data.length; i++) {
-      sum += data[i] * data[i];
-      count++;
+  private captureSample = () => {
+    if (!this.isRecording || !this.ctx) return;
+    const { rms, peak, zcr, voiceEnergy } = this.measureFrame();
+    const currentTime = this.ctx.currentTime - this.startTime;
+    this.samples.push({
+      time: Math.max(0, currentTime),
+      rms,
+      peak,
+      zcr,
+      voiceEnergy
+    });
+
+    // Real-time dynamic speech tracking
+    if (rms < this.noiseFloor && rms > 0.0002) {
+      this.noiseFloor = this.noiseFloor * 0.95 + rms * 0.05;
     }
-    
-    const rms = count > 0 ? Math.sqrt(sum / count) : 0;
-    this.samples.push({ time: (Date.now() - this.startTime) / 1000, rms });
-    this.animId = requestAnimationFrame(this.tick);
+    if (rms > this.livePeak) {
+      this.livePeak = this.livePeak * 0.85 + rms * 0.15;
+    }
+    this.speechThreshold = this.noiseFloor + Math.max(0.0005, (this.livePeak - this.noiseFloor) * 0.28);
+
+    const dt = 0.025;
+    const isFrameSpeech = rms >= this.speechThreshold;
+
+    if (isFrameSpeech) {
+      this.liveSilenceAccum = 0;
+      if (!this.liveInSpeech) {
+        this.liveOnsetAccum += dt;
+        if (this.liveOnsetAccum >= 0.075) { // 75ms onset
+          this.liveInSpeech = true;
+          this.liveSegmentCount++;
+          this.liveSpeechDuration += this.liveOnsetAccum;
+        }
+      } else {
+        this.liveSpeechDuration += dt;
+      }
+    } else {
+      if (!this.liveInSpeech) {
+        this.liveOnsetAccum = Math.max(0, this.liveOnsetAccum - dt * 0.5);
+      } else {
+        this.liveSilenceAccum += dt;
+        if (this.liveSilenceAccum >= 0.350) { // 350ms hangover
+          this.liveInSpeech = false;
+          this.liveOnsetAccum = 0;
+        } else {
+          this.liveSpeechDuration += dt;
+        }
+      }
+    }
   };
 
   getCurrentVolume(): number {
-    if (this.samples.length === 0) return 0;
-    return this.samples[this.samples.length - 1].rms;
+    if (this.analyser) {
+      const freqData = new Uint8Array(this.analyser.frequencyBinCount);
+      this.analyser.getByteFrequencyData(freqData);
+      let sum = 0;
+      for (let i = 0; i < freqData.length; i++) sum += freqData[i];
+      const avg = sum / freqData.length;
+      if (avg > 4) {
+        return Math.min(255, Math.round((avg - 4) * 4.5));
+      }
+    }
+    const lastRms = this.samples.length > 0 ? this.samples[this.samples.length - 1].rms : this.lastPcmRms;
+    if (lastRms === 0) return 0;
+    const normalized = Math.min(1.0, Math.max(0, (lastRms - 0.0002) * 100));
+    return Math.round(normalized * 255);
   }
 
-  stop(): { samples: { time: number; rms: number }[]; duration: number; noiseFloor: number } {
-    cancelAnimationFrame(this.animId);
-    this.ctx?.close().catch(() => {});
-    const duration = this.samples.length > 0
-      ? this.samples[this.samples.length - 1].time
-      : 0;
+  getDebugState(): AudioDebugState {
+    const lastSample = this.samples.length > 0 ? this.samples[this.samples.length - 1] : null;
+    return {
+      micConnected: !!this.source,
+      micTrackLive: this.audioTrack ? this.audioTrack.readyState === 'live' && this.audioTrack.enabled : false,
+      audioContextState: this.ctx ? this.ctx.state : 'uninitialized',
+      currentRms: lastSample ? Math.round(lastSample.rms * 10000) / 10000 : Math.round(this.lastPcmRms * 10000) / 10000,
+      noiseFloor: Math.round(this.noiseFloor * 10000) / 10000,
+      speechThreshold: Math.round(this.speechThreshold * 10000) / 10000,
+      isSpeechActive: this.liveInSpeech,
+      speechDuration: Math.round(this.liveSpeechDuration * 10) / 10,
+      segmentCount: this.liveSegmentCount
+    };
+  }
+
+  stop(): { samples: AudioSample[]; duration: number; noiseFloor: number } {
+    this.isRecording = false;
+    if (this.sampleIntervalId) {
+      clearInterval(this.sampleIntervalId);
+      this.sampleIntervalId = null;
+    }
+
+    const endAudioTime = this.ctx ? this.ctx.currentTime : (Date.now() / 1000);
+    const audioDuration = this.ctx ? Math.max(0, endAudioTime - this.startTime) : 0;
+    const wallDuration = (Date.now() - this.realStartTime) / 1000;
+    const duration = audioDuration > 0 ? audioDuration : wallDuration;
+
+    try {
+      this.processor?.disconnect();
+      this.silenceGain?.disconnect();
+      this.preamp?.disconnect();
+      this.source?.disconnect();
+      this.ctx?.close().catch(() => { });
+    } catch (e) { }
+
     return { samples: this.samples, duration, noiseFloor: this.noiseFloor };
   }
 }
 
 // ── Compute metrics from audio samples ──────────────────
 export function computeAudioMetrics(
-  samples: { time: number; rms: number }[],
+  samples: AudioSample[],
   totalDuration: number,
-  noiseFloor: number = 5
+  noiseFloor: number = 0.001
 ): Partial<SpeechMetrics> {
-  if (samples.length === 0) {
+  const roundedDuration = Math.round(totalDuration * 10) / 10;
+
+  if (!samples || samples.length === 0 || totalDuration <= 0) {
     return {
-      totalDuration, speechDuration: 0, silenceDuration: totalDuration,
-      pauseCount: 0, longPauseCount: 0, speechToSilenceRatio: 0, avgVolume: 0, volumeStability: 100
+      totalDuration: roundedDuration,
+      speechDuration: 0,
+      silenceDuration: roundedDuration,
+      pauseCount: 0,
+      longPauseCount: 0,
+      speechToSilenceRatio: 0,
+      avgVolume: 0,
+      volumeStability: 100,
+      speechSegments: [],
+      speechState: 'no_speech'
     };
   }
 
-  const sampleInterval = totalDuration / samples.length; // seconds per sample
-  let totalRms = 0;
+  // Sort RMS distribution to determine acoustic percentiles of this specific recording
+  const sortedRms = samples.map(s => s.rms).sort((a, b) => a - b);
+  const p10 = sortedRms[Math.floor(sortedRms.length * 0.10)] ?? 0.0005;
+  const p50 = sortedRms[Math.floor(sortedRms.length * 0.50)] ?? 0.0010;
+  const p80 = sortedRms[Math.floor(sortedRms.length * 0.80)] ?? 0.0020;
+  const p95 = sortedRms[Math.floor(sortedRms.length * 0.95)] ?? 0.0030;
+  const maxRms = sortedRms[sortedRms.length - 1] ?? 0;
 
-  // Threshold must be sufficiently above noise floor to be considered human speech
-  const SPEECH_THRESHOLD = Math.max(10, noiseFloor * 1.5); 
-  const MIN_SPEECH_DURATION = 0.15; // 150ms of sustained volume to count as speech (prevent clicks)
-  const HANGOVER_DURATION = 0.45; // 450ms of silence before ending speech segment (natural gaps)
+  const isDigitalSilence = maxRms < 0.00008;
 
-  let isSpeaking = false;
-  let currentSpeechLen = 0;
-  let currentSilenceLen = 0;
-  let speechSegments: {start: number, end: number}[] = [];
-  let currentSegmentStart = -1;
+  if (isDigitalSilence) {
+    return {
+      totalDuration: roundedDuration,
+      speechDuration: 0,
+      silenceDuration: roundedDuration,
+      pauseCount: 0,
+      longPauseCount: 0,
+      speechToSilenceRatio: 0,
+      avgVolume: 0,
+      volumeStability: 100,
+      speechSegments: [],
+      speechState: 'no_speech'
+    };
+  }
 
-  for (const s of samples) {
-    totalRms += s.rms;
-    const isAboveThreshold = s.rms > SPEECH_THRESHOLD;
+  // Adaptive Speech Threshold: sits between noise floor (p10) and speech energy (p80)
+  // Sensitive to low-gain Windows digital microphones
+  const delta = p80 - p10;
+  const SPEECH_THRESHOLD = delta > 0.0003
+    ? (p10 + delta * 0.22)
+    : (p10 + Math.max(0.0001, (maxRms - p10) * 0.20));
+  const ONSET_DURATION = 0.050;   // 50ms voice onset
+  const HANGOVER_DURATION = 0.250; // 250ms hangover
 
-    if (isAboveThreshold) {
-      currentSpeechLen += sampleInterval;
-      currentSilenceLen = 0;
+  let inSpeech = false;
+  let onsetEnergyTime = 0;
+  let onsetStartTime = 0;
+  let lastSpeechEndTime = 0;
+  let currentSegmentStart = 0;
+  const speechSegments: { start: number; end: number }[] = [];
 
-      if (!isSpeaking && currentSpeechLen >= MIN_SPEECH_DURATION) {
-        isSpeaking = true;
-        currentSegmentStart = s.time - currentSpeechLen;
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i];
+    const dt = i < samples.length - 1 ? Math.max(0.005, samples[i + 1].time - s.time) : 0.025;
+
+    // Frame classification: energy above adaptive speech threshold
+    const isSpeechFrame = s.rms >= SPEECH_THRESHOLD;
+
+    if (isSpeechFrame) {
+      if (!inSpeech) {
+        if (onsetEnergyTime === 0) {
+          onsetStartTime = s.time;
+        }
+        onsetEnergyTime += dt;
+        if (onsetEnergyTime >= ONSET_DURATION) {
+          inSpeech = true;
+          currentSegmentStart = onsetStartTime;
+          lastSpeechEndTime = s.time + dt;
+        }
+      } else {
+        lastSpeechEndTime = s.time + dt;
       }
     } else {
-      currentSilenceLen += sampleInterval;
-      currentSpeechLen = 0;
-
-      if (isSpeaking && currentSilenceLen >= HANGOVER_DURATION) {
-        isSpeaking = false;
-        speechSegments.push({start: currentSegmentStart, end: s.time - currentSilenceLen});
-        currentSegmentStart = -1;
+      if (!inSpeech) {
+        onsetEnergyTime = Math.max(0, onsetEnergyTime - dt * 0.5);
+        if (onsetEnergyTime === 0) onsetStartTime = 0;
+      } else {
+        const silenceElapsed = s.time - lastSpeechEndTime;
+        if (silenceElapsed >= HANGOVER_DURATION) {
+          inSpeech = false;
+          speechSegments.push({
+            start: currentSegmentStart,
+            end: lastSpeechEndTime
+          });
+          onsetEnergyTime = 0;
+          onsetStartTime = 0;
+        }
       }
     }
   }
 
-  // Handle end of recording
-  if (isSpeaking && currentSegmentStart !== -1) {
-    speechSegments.push({start: currentSegmentStart, end: samples[samples.length - 1].time});
+  // Close final speech segment if active when recording ended
+  if (inSpeech) {
+    speechSegments.push({
+      start: currentSegmentStart,
+      end: Math.min(totalDuration, lastSpeechEndTime)
+    });
   }
 
-  let speechDuration = speechSegments.reduce((sum, seg) => sum + (seg.end - seg.start), 0);
-  let silenceDuration = Math.max(0, totalDuration - speechDuration);
-  
+  // Merge micro-breaths (< 250ms)
+  const mergedSegments: { start: number; end: number }[] = [];
+  for (const seg of speechSegments) {
+    if (mergedSegments.length === 0) {
+      mergedSegments.push({ ...seg });
+    } else {
+      const prev = mergedSegments[mergedSegments.length - 1];
+      if (seg.start - prev.end < 0.25) {
+        prev.end = seg.end;
+      } else {
+        mergedSegments.push({ ...seg });
+      }
+    }
+  }
+
+  const rawSpeechDuration = mergedSegments.reduce((sum, seg) => sum + Math.max(0, seg.end - seg.start), 0);
+  const speechDuration = Math.min(roundedDuration, Math.round(rawSpeechDuration * 10) / 10);
+  const silenceDuration = Math.max(0, Math.round((roundedDuration - speechDuration) * 10) / 10);
+  const speechToSilenceRatio = roundedDuration > 0 ? Math.round((speechDuration / roundedDuration) * 100) / 100 : 0;
+
+  let speechState: 'no_speech' | 'insufficient_speech' | 'speech_available';
+  if (speechDuration === 0 || rawSpeechDuration < 0.2) {
+    speechState = 'no_speech';
+  } else if (speechDuration < 3.0) {
+    speechState = 'insufficient_speech';
+  } else {
+    speechState = 'speech_available';
+  }
+
   let pauseCount = 0;
   let longPauseCount = 0;
 
-  // Calculate pauses only BETWEEN verified speech segments
-  for (let i = 1; i < speechSegments.length; i++) {
-    const gap = speechSegments[i].start - speechSegments[i - 1].end;
+  for (let i = 1; i < mergedSegments.length; i++) {
+    const gap = mergedSegments[i].start - mergedSegments[i - 1].end;
     if (gap >= PAUSE_GAP) pauseCount++;
     if (gap >= LONG_PAUSE_GAP) longPauseCount++;
   }
 
-  // Calculate Volume Stability
-  let speechRmsVariances = [];
-  let speechSamples = samples.filter(s => s.rms > SPEECH_THRESHOLD);
-  let avgSpeechVolume = speechSamples.length > 0 ? speechSamples.reduce((a, b) => a + b.rms, 0) / speechSamples.length : 0;
-  
-  let volumeStability = 100;
-  if (speechSamples.length > 0) {
-    const variance = speechSamples.reduce((sum, s) => sum + Math.pow(s.rms - avgSpeechVolume, 2), 0) / speechSamples.length;
-    const stdDev = Math.sqrt(variance);
-    // Rough heuristic: higher standard deviation = lower stability
-    volumeStability = Math.max(0, 100 - (stdDev * 2));
+  if (mergedSegments.length > 0) {
+    const startGap = mergedSegments[0].start;
+    const endGap = roundedDuration - mergedSegments[mergedSegments.length - 1].end;
+    if (startGap >= LONG_PAUSE_GAP) longPauseCount++;
+    if (endGap >= LONG_PAUSE_GAP) longPauseCount++;
   }
 
-  const avgVolume = samples.length > 0 ? totalRms / samples.length : 0;
-  const speechToSilenceRatio = totalDuration > 0 ? speechDuration / totalDuration : 0;
+  const speechSamples = samples.filter(s => s.rms >= SPEECH_THRESHOLD);
+  const avgSpeechRms = speechSamples.length > 0
+    ? speechSamples.reduce((a, b) => a + b.rms, 0) / speechSamples.length
+    : 0;
+
+  let volumeStability = 100;
+  if (speechSamples.length > 3 && avgSpeechRms > 0) {
+    const variance = speechSamples.reduce((sum, s) => sum + Math.pow(s.rms - avgSpeechRms, 2), 0) / speechSamples.length;
+    const stdDev = Math.sqrt(variance);
+    const cv = stdDev / avgSpeechRms;
+    volumeStability = Math.max(0, Math.min(100, Math.round(100 - cv * 65)));
+  }
+
+  const avgTotalRms = samples.reduce((a, b) => a + b.rms, 0) / samples.length;
+  const avgVolume = Math.min(255, Math.round(avgTotalRms * 1000));
 
   return {
-    totalDuration,
-    speechDuration: Math.round(speechDuration * 10) / 10,
-    silenceDuration: Math.round(silenceDuration * 10) / 10,
+    totalDuration: roundedDuration,
+    speechDuration,
+    silenceDuration,
     pauseCount,
     longPauseCount,
-    speechToSilenceRatio: Math.round(speechToSilenceRatio * 100) / 100,
-    avgVolume: Math.round(avgVolume),
-    volumeStability: Math.round(volumeStability)
+    speechToSilenceRatio,
+    avgVolume,
+    volumeStability,
+    speechSegments: mergedSegments,
+    speechState
   };
 }
 
@@ -212,8 +556,8 @@ export function computeTranscriptMetrics(
   const words = transcript.trim().split(/\s+/).filter(Boolean);
   const wordCount = words.length;
 
-  // Words per minute (based on speech duration, not total duration)
-  const wordsPerMinute = speechDuration > 0
+  // Words per minute (calculated only when reliable speech data is available: speechDuration >= 3.0s)
+  const wordsPerMinute = speechDuration >= 3.0 && wordCount > 0
     ? Math.round((wordCount / speechDuration) * 60)
     : null;
 
@@ -260,6 +604,8 @@ export function mergeMetrics(
     wordsPerMinute: transcript?.wordsPerMinute ?? null,
     fillerWordCount: transcript?.fillerWordCount ?? null,
     fillerWords: transcript?.fillerWords ?? null,
+    speechSegments: audio.speechSegments ?? [],
+    speechState: audio.speechState ?? (audio.speechDuration && audio.speechDuration >= 3.0 ? 'speech_available' : audio.speechDuration && audio.speechDuration > 0 ? 'insufficient_speech' : 'no_speech')
   };
 }
 
@@ -274,7 +620,7 @@ export interface PerformanceBreakdown {
 }
 
 export function computePerformanceBreakdown(metrics: SpeechMetrics): PerformanceBreakdown | null {
-  if (!metrics || metrics.speechDuration < 3) return null;
+  if (!metrics || metrics.speechDuration < 3.0 || metrics.speechState === 'no_speech' || metrics.speechState === 'insufficient_speech') return null;
 
   // A. Speaking Rate — 20% (Target 120-160 WPM)
   let srScore: number | null = null;
@@ -323,7 +669,7 @@ export function computePerformanceBreakdown(metrics: SpeechMetrics): Performance
 
   let totalWeight = 0;
   let weightedSum = 0;
-  
+
   weights.forEach(w => {
     if (w.score !== null) {
       totalWeight += w.weight;
@@ -468,7 +814,7 @@ export function evaluateHRAnswer(
   // Generate Evidence-Based Feedback
   const strengths: string[] = [];
   const weaknesses: string[] = [];
-  
+
   if (contentScore >= 70 && actionVerbCount > 0) {
     strengths.push(`You used strong action-oriented language (e.g., "${words.find(w => actionVerbs.includes(w))}").`);
   }
@@ -633,10 +979,10 @@ export function generateFeedback(
 
 // ── Compute component scores from responses ──────────────
 export function computeComponentScores(responses: InterviewResponse[]): ComponentScores {
-  // Only consider responses with actual detected speech (> 1.5 seconds)
+  // Only consider responses with reliable detected speech (>= 3.0 seconds)
   const validMetrics = responses
     .map(r => r.metrics)
-    .filter((m): m is SpeechMetrics => m !== null && m.speechDuration >= 1.5);
+    .filter((m): m is SpeechMetrics => m !== null && m.speechDuration >= 3.0);
 
   if (validMetrics.length === 0) {
     return { communication: null, speakingConfidence: null, answerStructure: null, voiceClarity: null, responseTime: null };
@@ -668,12 +1014,12 @@ export function computeComponentScores(responses: InterviewResponse[]): Componen
     if (m.avgVolume > 20) s += 10;
     return Math.max(0, Math.min(100, Math.round(s)));
   });
-  const communication = commScores.length > 0 
+  const communication = commScores.length > 0
     ? Math.round(commScores.reduce((a, b) => a + b, 0) / commScores.length)
     : null;
 
   // Response time score - only for valid responses
-  const validResponsesWithRT = responses.filter(r => r.responseTime !== null && r.metrics && r.metrics.speechDuration >= 1.5);
+  const validResponsesWithRT = responses.filter(r => r.responseTime !== null && r.metrics && r.metrics.speechDuration >= 3.0);
   const avgRT = validResponsesWithRT.length > 0
     ? validResponsesWithRT.reduce((s, r) => s + (r.responseTime ?? 0), 0) / validResponsesWithRT.length
     : null;
@@ -683,10 +1029,10 @@ export function computeComponentScores(responses: InterviewResponse[]): Componen
   const withTranscripts = validMetrics.filter(m => m.transcript && m.transcript.length > 20);
   const answerStructure = withTranscripts.length > 0
     ? Math.round(withTranscripts.reduce((s, m) => {
-        const words = m.wordCount ?? 0;
-        const ratio = Math.min(words / 80, 1); // 80 words = full score
-        return s + ratio * 100;
-      }, 0) / withTranscripts.length)
+      const words = m.wordCount ?? 0;
+      const ratio = Math.min(words / 80, 1); // 80 words = full score
+      return s + ratio * 100;
+    }, 0) / withTranscripts.length)
     : null;
 
   return {
@@ -714,3 +1060,108 @@ export function createSpeechRecognizer(): any | null {
   rec.lang = 'en-US';
   return rec;
 }
+
+/**
+ * Enumerate audio input devices, prioritizing physical hardware microphones
+ * over silent virtual/loopback devices (e.g. NVIDIA Virtual Audio, Stereo Mix).
+ */
+export async function enumerateAudioInputDevices(): Promise<{
+  devices: MediaDeviceInfo[];
+  defaultPhysicalId: string;
+}> {
+  if (typeof navigator === "undefined" || !navigator.mediaDevices?.enumerateDevices) {
+    return { devices: [], defaultPhysicalId: "" };
+  }
+  try {
+    const devs = await navigator.mediaDevices.enumerateDevices();
+    const audioInputs = devs.filter(d => d.kind === "audioinput");
+    const physicalMic = audioInputs.find(d => {
+      const lbl = (d.label || "").toLowerCase();
+      return (
+        lbl.includes("intel") ||
+        lbl.includes("realtek") ||
+        lbl.includes("array") ||
+        lbl.includes("digital mic") ||
+        lbl.includes("headset") ||
+        lbl.includes("internal") ||
+        (lbl.includes("mic") && !lbl.includes("virtual") && !lbl.includes("nvidia") && !lbl.includes("stereo mix") && !lbl.includes("cable"))
+      );
+    });
+    return {
+      devices: audioInputs,
+      defaultPhysicalId: physicalMic ? physicalMic.deviceId : (audioInputs[0]?.deviceId || ""),
+    };
+  } catch (e) {
+    console.warn("enumerateAudioInputDevices error:", e);
+    return { devices: [], defaultPhysicalId: "" };
+  }
+}
+
+/**
+ * Request real microphone audio stream, automatically routing to the active physical
+ * microphone device to avoid silent virtual devices on Windows.
+ */
+export async function getPhysicalAudioStream(options?: {
+  deviceId?: string;
+  video?: boolean;
+}): Promise<MediaStream> {
+  if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+    throw new Error("Microphone recording is not supported in this browser.");
+  }
+
+  let chosenDeviceId = options?.deviceId;
+
+  // If no deviceId specified, find the physical microphone
+  if (!chosenDeviceId && typeof navigator.mediaDevices.enumerateDevices === "function") {
+    try {
+      const { defaultPhysicalId } = await enumerateAudioInputDevices();
+      if (defaultPhysicalId) {
+        chosenDeviceId = defaultPhysicalId;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const audioConstraints: MediaTrackConstraints = {
+    echoCancellation: true,
+    noiseSuppression: false,
+    autoGainControl: true,
+  };
+  if (chosenDeviceId) {
+    audioConstraints.deviceId = chosenDeviceId;
+  }
+
+  let stream: MediaStream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: audioConstraints,
+      video: !!options?.video,
+    });
+  } catch {
+    // Retry without exact deviceId constraint
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: false,
+          autoGainControl: true,
+        },
+        video: !!options?.video,
+      });
+    } catch {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+        video: !!options?.video,
+      });
+    }
+  }
+
+  const audioTracks = stream.getAudioTracks();
+  if (!audioTracks || audioTracks.length === 0 || !audioTracks[0].enabled || audioTracks[0].readyState !== "live") {
+    throw new Error("Microphone is unavailable or inactive. Please check your physical audio device.");
+  }
+
+  return stream;
+}
+

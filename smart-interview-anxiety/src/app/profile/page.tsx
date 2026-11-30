@@ -3,7 +3,7 @@ import AppLayout from "@/components/AppLayout";
 import { useEffect, useState } from "react";
 import { onAuthStateChanged } from "firebase/auth";
 import { auth } from "@/lib/firebase";
-import { loadProfile, saveProfile } from "@/lib/storage";
+import { loadProfile, saveProfile, subscribeProfile } from "@/lib/storage";
 import type { UserProfile } from "@/types";
 
 export default function ProfilePage() {
@@ -13,14 +13,24 @@ export default function ProfilePage() {
   const [msg, setMsg] = useState({ text: "", type: "" });
 
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (u) => {
+    let unsubProfile: (() => void) | null = null;
+    const unsubAuth = onAuthStateChanged(auth, async (u) => {
       if (u) {
-        const p = await loadProfile(u.uid);
-        setProfile(p);
+        unsubProfile?.();
+        unsubProfile = subscribeProfile(u.uid, (p) => {
+          if (p) {
+            setProfile(p);
+          }
+          setLoading(false);
+        });
+      } else {
+        setLoading(false);
       }
-      setLoading(false);
     });
-    return unsub;
+    return () => {
+      unsubAuth();
+      unsubProfile?.();
+    };
   }, []);
 
   if (loading) return <AppLayout><div className="page-wrap"><div style={{ display: "flex", justifyContent: "center", paddingTop: 60 }}><div className="spinner spinner-lg" /></div></div></AppLayout>;

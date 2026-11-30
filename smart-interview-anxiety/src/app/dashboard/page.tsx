@@ -3,9 +3,13 @@ import AppLayout from "@/components/AppLayout";
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { onAuthStateChanged } from "firebase/auth";
-import { auth, db } from "@/lib/firebase";
-import { collection, query, orderBy, getDocs } from "firebase/firestore";
-import { loadProfile } from "@/lib/storage";
+import { auth } from "@/lib/firebase";
+import {
+  subscribeProfile,
+  subscribeAssessments,
+  subscribeInterviews,
+  subscribePractices
+} from "@/lib/storage";
 import type { Assessment, InterviewSession, UserProfile } from "@/types";
 
 export default function DashboardPage() {
@@ -21,30 +25,50 @@ export default function DashboardPage() {
     const h = new Date().getHours();
     setGreeting(h < 12 ? "Good morning" : h < 17 ? "Good afternoon" : "Good evening");
 
-    const unsub = onAuthStateChanged(auth, async (user) => {
-      if (!user) return;
-      try {
-        const [aSnap, iSnap, pSnap] = await Promise.all([
-          getDocs(query(collection(db, "users", user.uid, "assessments"), orderBy("createdAt", "desc"))),
-          getDocs(query(collection(db, "users", user.uid, "interviews"), orderBy("createdAt", "desc"))),
-          getDocs(collection(db, "users", user.uid, "practices"))
-        ]);
-        
-        if (!aSnap.empty) setLatest(aSnap.docs[0].data() as Assessment);
-        if (!iSnap.empty) setLastInterview(iSnap.docs[0].data() as InterviewSession);
-        
-        setTotalInterviews(iSnap.size);
-        setTotalPractices(pSnap.size);
-        
-        const p = await loadProfile(user.uid);
-        setProfile(p);
-      } catch (e) {
-        console.error("Failed to load dashboard data", e);
-      } finally {
+    let unsubProfile: (() => void) | null = null;
+    let unsubAssessments: (() => void) | null = null;
+    let unsubInterviews: (() => void) | null = null;
+    let unsubPractices: (() => void) | null = null;
+
+    const unsubAuth = onAuthStateChanged(auth, (user) => {
+      if (!user) {
         setLoaded(true);
+        return;
       }
+
+      unsubProfile?.();
+      unsubAssessments?.();
+      unsubInterviews?.();
+      unsubPractices?.();
+
+      unsubProfile = subscribeProfile(user.uid, (p) => {
+        setProfile(p);
+      });
+
+      unsubAssessments = subscribeAssessments(user.uid, (list) => {
+        setLatest(list[0] || null);
+        setLoaded(true);
+      });
+
+      unsubInterviews = subscribeInterviews(user.uid, (list) => {
+        setLastInterview(list[0] || null);
+        setTotalInterviews(list.length);
+        setLoaded(true);
+      });
+
+      unsubPractices = subscribePractices(user.uid, (list) => {
+        setTotalPractices(list.length);
+        setLoaded(true);
+      });
     });
-    return unsub;
+
+    return () => {
+      unsubAuth();
+      unsubProfile?.();
+      unsubAssessments?.();
+      unsubInterviews?.();
+      unsubPractices?.();
+    };
   }, []);
 
   const name = profile?.fullName?.split(" ")[0] || "there";

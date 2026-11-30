@@ -2,14 +2,47 @@
 import AppLayout from "@/components/AppLayout";
 import Link from "next/link";
 import { useEffect, useState } from "react";
-import { getLatestAssessment } from "@/lib/storage";
+import { onAuthStateChanged } from "firebase/auth";
+import { auth } from "@/lib/firebase";
+import { getLatestAssessment, fetchLatestAssessment } from "@/lib/storage";
 import { anxietyInsight, confidenceInsight, readinessInsight, anxietyColor, scoreColor } from "@/lib/scoring";
 import type { Assessment } from "@/types";
 
 export default function AssessmentResultsPage() {
   const [assessment, setAssessment] = useState<Assessment | null>(null);
+  const [loading, setLoading] = useState(true);
 
-  useEffect(() => { setAssessment(getLatestAssessment()); }, []);
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (user) => {
+      if (user) {
+        const cached = getLatestAssessment(user.uid);
+        if (cached) setAssessment(cached);
+        try {
+          const fresh = await fetchLatestAssessment(user.uid);
+          if (fresh) setAssessment(fresh);
+        } catch (e) {
+          console.warn("Failed to fetch fresh assessment", e);
+        } finally {
+          setLoading(false);
+        }
+      } else {
+        setLoading(false);
+      }
+    });
+    return unsub;
+  }, []);
+
+  if (loading && !assessment) {
+    return (
+      <AppLayout>
+        <div className="page-wrap">
+          <div style={{ display: "flex", justifyContent: "center", paddingTop: 60 }}>
+            <div className="spinner spinner-lg" />
+          </div>
+        </div>
+      </AppLayout>
+    );
+  }
 
   if (!assessment) return (
     <AppLayout>

@@ -2,7 +2,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState, useEffect } from "react";
-import { createUserWithEmailAndPassword, updateProfile, onAuthStateChanged } from "firebase/auth";
+import { createUserWithEmailAndPassword, updateProfile, sendEmailVerification, onAuthStateChanged } from "firebase/auth";
 import { auth } from "@/lib/firebase";
 import { saveProfile } from "@/lib/storage";
 import type { UserProfile } from "@/types";
@@ -15,14 +15,9 @@ export default function RegisterPage() {
     fullName: "", email: "", password: "", confirmPassword: "",
   });
 
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (user) => {
-      if (user && !loading) {
-        router.replace("/dashboard");
-      }
-    });
-    return unsub;
-  }, [router, loading]);
+  // No auto-redirect here — if a user navigates to /register while logged in,
+  // we let them proceed (or they can navigate to /login).
+  // The auto-redirect was a secondary cause of the silent sign-in bug.
 
   const set = (k: string, v: string) => setForm(f => ({ ...f, [k]: v }));
 
@@ -33,14 +28,20 @@ export default function RegisterPage() {
     if (form.password.length < 6) { setError("Password must be at least 6 characters."); return; }
     setLoading(true);
     try {
-      const cred = await createUserWithEmailAndPassword(auth, form.email, form.password);
-      await updateProfile(cred.user, { displayName: form.fullName });
+      const normalizedEmail = form.email.trim().toLowerCase();
+      const cred = await createUserWithEmailAndPassword(auth, normalizedEmail, form.password);
+      await updateProfile(cred.user, { displayName: form.fullName.trim() });
+      try {
+        await sendEmailVerification(cred.user);
+      } catch (evErr) {
+        console.warn("Email verification link dispatch error:", evErr);
+      }
       
       // Initialize profile with default values, they can edit later
       const profile: UserProfile = {
         uid: cred.user.uid,
-        fullName: form.fullName,
-        email: form.email,
+        fullName: form.fullName.trim(),
+        email: normalizedEmail,
         education: "",
         college: "",
         targetRole: "General",

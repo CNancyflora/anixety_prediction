@@ -2,9 +2,9 @@
 import AppLayout from "@/components/AppLayout";
 import Link from "next/link";
 import { useEffect, useState } from "react";
-import { auth, db } from "@/lib/firebase";
+import { auth } from "@/lib/firebase";
 import { onAuthStateChanged } from "firebase/auth";
-import { collection, query, getDocs } from "firebase/firestore";
+import { subscribeAssessments, subscribeInterviews } from "@/lib/storage";
 import type { Assessment, InterviewSession, ProgressDataPoint } from "@/types";
 
 export default function ProgressPage() {
@@ -12,52 +12,67 @@ export default function ProgressPage() {
   const [loaded, setLoaded] = useState(false);
 
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (user) => {
-      if (user) {
-        try {
-          const assessmentsQ = query(collection(db, "users", user.uid, "assessments"));
-          const interviewsQ = query(collection(db, "users", user.uid, "interviews"));
-          
-          const [aSnap, iSnap] = await Promise.all([getDocs(assessmentsQ), getDocs(interviewsQ)]);
-          
-          const data: ProgressDataPoint[] = [];
-          
-          aSnap.docs.forEach(doc => {
-            const a = doc.data() as Assessment;
-            data.push({
-              date: a.completedAt,
-              type: "assessment",
-              anxiety: a.scores.anxiety,
-              confidence: a.scores.confidence,
-              readiness: a.scores.readiness,
-            });
-          });
+    let currentAssessments: Assessment[] = [];
+    let currentInterviews: InterviewSession[] = [];
 
-          iSnap.docs.forEach(doc => {
-            const i = doc.data() as InterviewSession;
-            if (i.overallScore !== null) {
-              data.push({
-                date: i.completedAt,
-                type: "interview",
-                overallScore: i.overallScore,
-              });
-            }
-          });
+    const rebuildPoints = () => {
+      const data: ProgressDataPoint[] = [];
 
-          data.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-          setPoints(data);
-        } catch (e) {
-          console.error("Failed to load progress data", e);
-        } finally {
-          setLoaded(true);
+      currentAssessments.forEach(a => {
+        if (a.scores) {
+          data.push({
+            date: a.completedAt,
+            type: "assessment",
+            anxiety: a.scores.anxiety,
+            confidence: a.scores.confidence,
+            readiness: a.scores.readiness,
+          });
         }
+      });
+
+      currentInterviews.forEach(i => {
+        if (i.overallScore !== null && i.overallScore !== undefined) {
+          data.push({
+            date: i.completedAt,
+            type: "interview",
+            overallScore: i.overallScore,
+          });
+        }
+      });
+
+      data.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+      setPoints(data);
+      setLoaded(true);
+    };
+
+    let unsubAssessments: (() => void) | null = null;
+    let unsubInterviews: (() => void) | null = null;
+
+    const unsubAuth = onAuthStateChanged(auth, (user) => {
+      if (user) {
+        unsubAssessments?.();
+        unsubInterviews?.();
+
+        unsubAssessments = subscribeAssessments(user.uid, (list) => {
+          currentAssessments = list;
+          rebuildPoints();
+        });
+
+        unsubInterviews = subscribeInterviews(user.uid, (list) => {
+          currentInterviews = list;
+          rebuildPoints();
+        });
       } else {
         setPoints([]);
         setLoaded(true);
       }
     });
 
-    return () => unsub();
+    return () => {
+      unsubAuth();
+      unsubAssessments?.();
+      unsubInterviews?.();
+    };
   }, []);
 
   if (!loaded) return <AppLayout><div className="page-wrap"><div style={{ display: "flex", justifyContent: "center", paddingTop: 60 }}><div className="spinner spinner-lg" /></div></div></AppLayout>;

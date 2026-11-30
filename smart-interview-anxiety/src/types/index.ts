@@ -60,6 +60,8 @@ export interface SpeechMetrics {
   wordsPerMinute: number | null;
   fillerWordCount: number | null;
   fillerWords: string[] | null;
+  speechSegments?: { start: number; end: number }[];
+  speechState?: 'no_speech' | 'insufficient_speech' | 'speech_available';
 }
 
 export interface PracticeSession {
@@ -161,6 +163,7 @@ export interface ResumeReport {
   fileType: string;
   targetRole: string;
   uploadDate: string;
+  wordCount?: number;
   resumeValidationResult: string;
   detectedSections: Record<string, 'PRESENT' | 'MISSING' | 'PARTIALLY DETECTED'>;
   contactInformation: Record<string, boolean>;
@@ -169,6 +172,11 @@ export interface ResumeReport {
     detectedKeywords: string[];
     missingKeywords: string[];
     matchPercentage: number;
+  };
+  jobDescriptionMatch?: {
+    matchScore: number;
+    matchedKeywords: string[];
+    missingKeywords: string[];
   };
   formattingFindings: { label: string; ok: boolean; warn: boolean; desc: string }[];
   atsScore: number;

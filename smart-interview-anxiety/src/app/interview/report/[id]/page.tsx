@@ -50,8 +50,10 @@ export default function InterviewReportPage({ params }: { params: Promise<{ id: 
   const s = session.componentScores;
   const comp = session.completedAt;
   const dur = Math.round((new Date(session.completedAt).getTime() - new Date(session.startedAt).getTime()) / 1000);
-  const validResponses = session.responses.filter(r => r.metrics && r.metrics.speechDuration >= 1.5);
+  const validResponses = session.responses.filter(r => r.metrics && r.metrics.speechDuration >= 3.0);
   const totalSpeechDuration = session.responses.reduce((sum, r) => sum + (r.metrics?.speechDuration || 0), 0);
+  const isNoSpeech = totalSpeechDuration === 0;
+  const isInsufficient = !isNoSpeech && (validResponses.length === 0 || session.overallScore === null);
 
   return (
     <AppLayout>
@@ -65,20 +67,23 @@ export default function InterviewReportPage({ params }: { params: Promise<{ id: 
 
         {/* Overall Score */}
         <div className="card" style={{ marginBottom: 20 }}>
-          {session.overallScore === null && validResponses.length === 0 && (
-            <div style={{ background: "var(--amber-bg)", padding: 20, borderBottom: "1px solid var(--amber-border)" }}>
-              <div style={{ fontSize: 16, fontWeight: 700, color: "var(--amber)", marginBottom: 4 }}>NO SPEECH DETECTED</div>
-              <p style={{ fontSize: 14, color: "var(--text-2)", margin: 0 }}>
-                We couldn't detect spoken responses during this interview, so a reliable performance score could not be calculated. CalmHire could not calculate an overall performance score because no spoken responses were detected.
+          {isNoSpeech && (
+            <div style={{ background: "rgba(239,68,68,0.1)", padding: 20, borderBottom: "1px solid rgba(239,68,68,0.2)" }}>
+              <div style={{ fontSize: 16, fontWeight: 700, color: "var(--red)", marginBottom: 4 }}>NO SPEECH DETECTED</div>
+              <p style={{ fontSize: 14, color: "var(--text-2)", margin: 0, lineHeight: 1.6 }}>
+                Silence detected throughout the interview recording. Please verify your microphone is unmuted and speak clearly into your device. CalmHire could not calculate an overall performance score because no spoken responses were detected.
               </p>
             </div>
           )}
-          {session.overallScore === null && validResponses.length > 0 && (
+          {isInsufficient && (
             <div style={{ background: "var(--amber-bg)", padding: 20, borderBottom: "1px solid var(--amber-border)" }}>
-              <div style={{ fontSize: 16, fontWeight: 700, color: "var(--amber)", marginBottom: 4 }}>Analysis unavailable</div>
-              <p style={{ fontSize: 14, color: "var(--text-2)", margin: 0 }}>
-                Not enough valid responses to calculate a reliable overall performance score.
+              <div style={{ fontSize: 16, fontWeight: 700, color: "var(--amber)", marginBottom: 4 }}>INSUFFICIENT SPEECH DATA</div>
+              <p style={{ fontSize: 14, color: "var(--text-2)", margin: "0 0 8px 0", lineHeight: 1.6 }}>
+                Speech was detected ({totalSpeechDuration.toFixed(1)}s), but the sample was too short for a reliable interview performance score. A minimum of 3 seconds of sustained speech per response is required.
               </p>
+              <div style={{ fontSize: 13, color: "var(--text-3)", fontStyle: "italic" }}>
+                Tip: For meaningful interview performance analytics, please answer each question in complete sentences.
+              </div>
             </div>
           )}
           <div className="card-body" style={{ display: "flex", alignItems: "center", gap: 24, flexWrap: "wrap" }}>
@@ -90,14 +95,14 @@ export default function InterviewReportPage({ params }: { params: Promise<{ id: 
                   <div style={{ fontSize: 12, color: "var(--text-2)", marginTop: 4 }}>{session.overallScore >= 75 ? "Good performance" : session.overallScore >= 50 ? "Developing" : "Needs practice"}</div>
                 </>
               ) : (
-                <div style={{ fontSize: 18, fontWeight: 800, color: "var(--text-3)", margin: "16px 0" }}>Not available</div>
+                <div style={{ fontSize: 18, fontWeight: 800, color: "var(--text-3)", margin: "16px 0" }}>N/A</div>
               )}
             </div>
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16, flex: 1 }}>
               <Stat label="Recording Duration" value={`${Math.floor(dur / 60)}m ${dur % 60}s`} />
               <Stat label="Detected Speech" value={`${totalSpeechDuration.toFixed(1)}s`} />
               <Stat label="Questions Presented" value={String(session.questions.length)} />
-              <Stat label="Responses Detected" value={`${validResponses.length}/${session.questions.length}`} />
+              <Stat label="Responses Analyzed" value={`${validResponses.length}/${session.questions.length}`} />
             </div>
           </div>
         </div>
@@ -107,11 +112,11 @@ export default function InterviewReportPage({ params }: { params: Promise<{ id: 
           <div className="card-header"><span className="section-title">Performance Breakdown</span></div>
           <div className="card-body">
             {session.overallScore === null && (
-               <p style={{ fontSize: 13, color: "var(--amber)", marginBottom: 16, lineHeight: 1.6, fontWeight: 600 }}>
-                 No sufficient speech data was detected to calculate accurate performance metrics.
-               </p>
+              <p style={{ fontSize: 13, color: "var(--amber)", marginBottom: 16, lineHeight: 1.6, fontWeight: 600 }}>
+                {isNoSpeech ? "No spoken response was detected across the interview." : "Speech samples were insufficient (< 3.0s) to calculate reliable component scores."}
+              </p>
             )}
-            <ComponentRow label="Communication" score={s.communication} desc={s.communication === null ? "No spoken response was detected." : "Speech-to-silence ratio and volume consistency."} />
+            <ComponentRow label="Communication" score={s.communication} desc={s.communication === null ? "No sufficient spoken response was detected." : "Speech-to-silence ratio and volume consistency."} />
             <ComponentRow label="Speaking Performance" score={s.speakingConfidence} desc={s.speakingConfidence === null ? "No sufficient speech data was detected." : "Composite of pause count, filler words, and WPM."} />
             <ComponentRow label="Answer Structure" score={s.answerStructure} desc={s.answerStructure === null ? "No spoken answer was detected." : "Based on word count and response completeness (where available)."} />
             <ComponentRow label="Voice Clarity" score={s.voiceClarity} desc={s.voiceClarity === null ? "No answer transcript was available." : "Speaking rate alignment with recommended 80–150 WPM."} />
@@ -127,16 +132,27 @@ export default function InterviewReportPage({ params }: { params: Promise<{ id: 
               <thead><tr><th>#</th><th>Question</th><th>Status</th><th>Response Time</th><th>Duration</th><th>WPM</th></tr></thead>
               <tbody>
                 {session.responses.map((r, i) => {
-                  const hasSpeech = r.metrics && r.metrics.speechDuration >= 1.5;
+                  const speechDur = r.metrics?.speechDuration ?? 0;
+                  const isAnswered = speechDur >= 3.0;
+                  const statusText = speechDur === 0
+                    ? "No speech detected"
+                    : speechDur < 3.0
+                      ? "Insufficient speech (<3s)"
+                      : "Answered";
+                  const statusColor = speechDur === 0
+                    ? "var(--red)"
+                    : speechDur < 3.0
+                      ? "var(--amber)"
+                      : "var(--green)";
                   return (
-                  <tr key={i}>
-                    <td style={{ fontWeight: 700, color: "var(--text-3)" }}>{i + 1}</td>
-                    <td style={{ maxWidth: 200, fontSize: 12 }}>{r.questionText}</td>
-                    <td style={{ fontSize: 12, color: hasSpeech ? "var(--green)" : "var(--amber)", fontWeight: 600 }}>{hasSpeech ? "Answered" : "No response detected"}</td>
-                    <td>{hasSpeech && r.responseTime !== null ? `${r.responseTime.toFixed(1)}s` : <span style={{ color: "var(--text-3)" }}>N/A</span>}</td>
-                    <td>{hasSpeech && r.metrics ? `${r.metrics.speechDuration.toFixed(1)}s` : <span style={{ color: "var(--text-3)" }}>N/A</span>}</td>
-                    <td>{hasSpeech && r.metrics?.wordsPerMinute ? r.metrics.wordsPerMinute : <span style={{ color: "var(--text-3)" }}>N/A</span>}</td>
-                  </tr>
+                    <tr key={i}>
+                      <td style={{ fontWeight: 700, color: "var(--text-3)" }}>{i + 1}</td>
+                      <td style={{ maxWidth: 200, fontSize: 12 }}>{r.questionText}</td>
+                      <td style={{ fontSize: 12, color: statusColor, fontWeight: 600 }}>{statusText}</td>
+                      <td>{isAnswered && r.responseTime !== null ? `${r.responseTime.toFixed(1)}s` : <span style={{ color: "var(--text-3)" }}>N/A</span>}</td>
+                      <td>{speechDur > 0 ? `${speechDur.toFixed(1)}s` : <span style={{ color: "var(--text-3)" }}>0.0s</span>}</td>
+                      <td>{isAnswered && r.metrics?.wordsPerMinute ? r.metrics.wordsPerMinute : <span style={{ color: "var(--text-3)" }}>N/A</span>}</td>
+                    </tr>
                   );
                 })}
               </tbody>

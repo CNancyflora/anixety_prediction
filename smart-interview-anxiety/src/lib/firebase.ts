@@ -1,6 +1,6 @@
 import { initializeApp, getApps, getApp } from "firebase/app";
 import { getAnalytics, isSupported } from "firebase/analytics";
-import { getAuth } from "firebase/auth";
+import { getAuth, browserSessionPersistence, setPersistence } from "firebase/auth";
 import { getFirestore } from "firebase/firestore";
 import { getStorage } from "firebase/storage";
 
@@ -17,8 +17,26 @@ const firebaseConfig = {
 // Initialize Firebase only once
 const app = !getApps().length ? initializeApp(firebaseConfig) : getApp();
 
-// Initialize Auth, Firestore, and Storage
+// Initialize Auth
 const auth = getAuth(app);
+
+// ── PERSISTENCE FIX ────────────────────────────────────────────────────────
+// Firebase defaults to browserLocalPersistence (IndexedDB), which survives
+// browser restarts and automatically restores the previous user's session.
+// This causes "auto sign-in" behavior when the app is reopened.
+//
+// We switch to browserSessionPersistence (sessionStorage):
+//   • Session persists across page REFRESHES within the same tab ✅
+//   • Session is CLEARED when the tab or browser is closed ✅
+//   • Fresh browser open = no session = login page shows clean ✅
+//   • signOut() still works normally ✅
+// ──────────────────────────────────────────────────────────────────────────
+if (typeof window !== "undefined") {
+  setPersistence(auth, browserSessionPersistence).catch((err) => {
+    console.warn("CalmHire: Failed to set auth persistence:", err);
+  });
+}
+
 const db = getFirestore(app);
 const storage = getStorage(app);
 

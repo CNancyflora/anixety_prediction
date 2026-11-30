@@ -5,11 +5,50 @@ import { useEffect, useRef, useState } from "react";
 import { onAuthStateChanged } from "firebase/auth";
 import { auth } from "@/lib/firebase";
 import { SPEAKING_QUESTIONS } from "@/lib/questions";
-import { AudioAnalyzer, computeAudioMetrics, computeTranscriptMetrics, mergeMetrics, computeSpeakingConfidence, createSpeechRecognizer, isSpeechRecognitionAvailable, computePerformanceBreakdown } from "@/lib/speechAnalysis";
+import { AudioAnalyzer, computeAudioMetrics, computeTranscriptMetrics, mergeMetrics, computeSpeakingConfidence, createSpeechRecognizer, isSpeechRecognitionAvailable, computePerformanceBreakdown, enumerateAudioInputDevices, getPhysicalAudioStream, type AudioDebugState } from "@/lib/speechAnalysis";
 import { savePractice, newId } from "@/lib/storage";
 import type { SpeechMetrics } from "@/types";
 
 type Stage = "setup" | "consent" | "calibrating" | "recording" | "done" | "error";
+
+function VadDebugPanel({ debug }: { debug: AudioDebugState | null }) {
+  if (!debug) return null;
+  return (
+    <div style={{
+      marginTop: 12,
+      padding: 12,
+      background: "#0d1b2a",
+      borderRadius: 8,
+      border: "1px solid #1e3a5f",
+      fontFamily: "monospace",
+      fontSize: 12,
+      color: "#e0e6ed"
+    }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8, borderBottom: "1px solid #1e3a5f", paddingBottom: 4 }}>
+        <span style={{ fontWeight: 700, color: "#60a5fa" }}>⚙️ VAD Live Diagnostics</span>
+        <span style={{
+          padding: "2px 6px",
+          borderRadius: 4,
+          fontSize: 10,
+          fontWeight: 700,
+          background: debug.isSpeechActive ? "#15803d" : "#334155",
+          color: "#ffffff"
+        }}>
+          {debug.isSpeechActive ? "VOICE ACTIVE" : "SILENCE"}
+        </span>
+      </div>
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "6px 16px" }}>
+        <div><span style={{ color: "#94a3b8" }}>Microphone:</span> <span style={{ color: debug.micTrackLive ? "#4ade80" : "#f87171" }}>{debug.micTrackLive ? "Connected (Live)" : "Offline / Inactive"}</span></div>
+        <div><span style={{ color: "#94a3b8" }}>AudioContext:</span> <span style={{ color: debug.audioContextState === 'running' ? "#4ade80" : "#facc15" }}>{debug.audioContextState}</span></div>
+        <div><span style={{ color: "#94a3b8" }}>Current RMS:</span> <span style={{ fontWeight: 700 }}>{debug.currentRms.toFixed(4)}</span></div>
+        <div><span style={{ color: "#94a3b8" }}>Noise Floor:</span> <span>{debug.noiseFloor.toFixed(4)}</span></div>
+        <div><span style={{ color: "#94a3b8" }}>Speech Threshold:</span> <span style={{ color: "#38bdf8" }}>{debug.speechThreshold.toFixed(4)}</span></div>
+        <div><span style={{ color: "#94a3b8" }}>Speech Duration:</span> <span style={{ fontWeight: 700, color: "#4ade80" }}>{debug.speechDuration.toFixed(1)}s</span></div>
+        <div><span style={{ color: "#94a3b8" }}>Speech Segments:</span> <span>{debug.segmentCount}</span></div>
+      </div>
+    </div>
+  );
+}
 
 export default function SpeakingPracticePage() {
   const [uid, setUid] = useState<string | null>(null);
@@ -22,10 +61,16 @@ export default function SpeakingPracticePage() {
   const [metrics, setMetrics] = useState<SpeechMetrics | null>(null);
   const [sci, setSci] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
+  const [debugOpen, setDebugOpen] = useState(true);
+  const [debugState, setDebugState] = useState<AudioDebugState | null>(null);
+  const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>("");
+  const [preTestVolume, setPreTestVolume] = useState<number>(0);
 
   const analyzerRef = useRef<AudioAnalyzer | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const timerRef = useRef<any>(null);
+  const volTimerRef = useRef<any>(null);
   const recognizerRef = useRef<any>(null);
   const transcriptRef = useRef("");
   const transcriptConfRef = useRef<number | null>(null);
@@ -34,26 +79,145 @@ export default function SpeakingPracticePage() {
     const unsub = onAuthStateChanged(auth, u => { if (u) setUid(u.uid); });
     return unsub;
   }, []);
-  useEffect(() => () => { clearInterval(timerRef.current); streamRef.current?.getTracks().forEach(t => t.stop()); }, []);
+
+  // Enumerate audio input devices
+  useEffect(() => {
+    enumerateAudioInputDevices().then(({ devices: devs, defaultPhysicalId }) => {
+      setDevices(devs);
+      if (defaultPhysicalId && !selectedDeviceId) {
+        setSelectedDeviceId(defaultPhysicalId);
+      }
+    });
+  }, [stage, selectedDeviceId]);
+
+  // Live microphone preview tester during consent stage
+  useEffect(() => {
+    let previewStream: MediaStream | null = null;
+    let previewCtx: AudioContext | null = null;
+    let previewInterval: any = null;
+
+    if (stage === "consent") {
+      const startPreview = async () => {
+        try {
+          const constraints: any = {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: true,
+          };
+          if (selectedDeviceId) {
+            constraints.deviceId = { exact: selectedDeviceId };
+          }
+          previewStream = await navigator.mediaDevices.getUserMedia({ audio: constraints });
+          
+          // Re-enumerate to get human-readable device labels now that permission was granted
+          const devs = await navigator.mediaDevices.enumerateDevices();
+          setDevices(devs.filter(d => d.kind === "audioinput"));
+
+          const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+          previewCtx = new AudioCtx();
+          if (previewCtx.state === "suspended") {
+            previewCtx.resume().catch(() => {});
+          }
+
+          const source = previewCtx.createMediaStreamSource(previewStream);
+          const gain = previewCtx.createGain();
+          gain.gain.value = 3.0; // 3x preamp for sensitive meter
+          source.connect(gain);
+
+          const analyser = previewCtx.createAnalyser();
+          analyser.fftSize = 512;
+          gain.connect(analyser);
+
+          const silenceGain = previewCtx.createGain();
+          silenceGain.gain.value = 0;
+          analyser.connect(silenceGain);
+          silenceGain.connect(previewCtx.destination);
+
+          const timeData = new Uint8Array(analyser.fftSize);
+          const freqData = new Uint8Array(analyser.frequencyBinCount);
+          previewInterval = setInterval(() => {
+            if (previewCtx && previewCtx.state === "suspended") {
+              previewCtx.resume().catch(() => {});
+            }
+            analyser.getByteTimeDomainData(timeData);
+            analyser.getByteFrequencyData(freqData);
+
+            let peak = 0;
+            for (let i = 0; i < timeData.length; i++) {
+              const diff = Math.abs(timeData[i] - 128);
+              if (diff > peak) peak = diff;
+            }
+
+            let freqSum = 0;
+            for (let i = 0; i < freqData.length; i++) freqSum += freqData[i];
+            const freqAvg = freqSum / freqData.length;
+
+            const timeVol = Math.min(100, Math.round((peak / 128) * 160));
+            const freqVol = Math.min(100, Math.round(freqAvg * 2.5));
+            const vol = Math.max(timeVol, freqVol);
+
+            setPreTestVolume(vol);
+          }, 50);
+        } catch (e) {
+          console.warn("Audio preview note:", e);
+        }
+      };
+      startPreview();
+    }
+
+    return () => {
+      clearInterval(previewInterval);
+      previewStream?.getTracks().forEach(t => t.stop());
+      previewCtx?.close().catch(() => {});
+    };
+  }, [stage, selectedDeviceId]);
+
+  useEffect(() => () => {
+    clearInterval(timerRef.current);
+    clearInterval(volTimerRef.current);
+    streamRef.current?.getTracks().forEach(t => t.stop());
+  }, []);
 
   const question = SPEAKING_QUESTIONS[qIndex];
   const fmt = (s: number) => `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
 
   const startRecording = async () => {
     setError(""); transcriptRef.current = ""; setTranscript(""); setElapsed(0);
+    
+    // Create AudioContext synchronously within user click gesture to prevent Chromium suspending it
+    const AudioCtx = typeof window !== "undefined" ? (window.AudioContext || (window as any).webkitAudioContext) : null;
+    const userGestureCtx = AudioCtx ? new AudioCtx() : undefined;
+    if (userGestureCtx && userGestureCtx.state === 'suspended') {
+      userGestureCtx.resume().catch(() => {});
+    }
+
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await getPhysicalAudioStream({ deviceId: selectedDeviceId || undefined });
+      const audioTracks = stream.getAudioTracks();
+      if (!audioTracks || audioTracks.length === 0 || !audioTracks[0].enabled || audioTracks[0].readyState !== "live") {
+        throw new Error("Microphone unavailable or inactive. Please check your audio device.");
+      }
+      if (audioTracks[0].muted) {
+        setError("Warning: Your microphone appears to be muted in Windows system settings or by a hardware key.");
+      }
+      audioTracks[0].onmute = () => {
+        setError("Microphone was muted by hardware switch or system settings.");
+      };
+      audioTracks[0].onunmute = () => {
+        setError("");
+      };
       streamRef.current = stream;
       const analyzer = new AudioAnalyzer();
-      await analyzer.connect(stream);
+      await analyzer.connect(stream, userGestureCtx);
       setStage("calibrating");
-      await analyzer.calibrate(1000);
+      await analyzer.calibrate(600);
       analyzerRef.current = analyzer;
       analyzer.startRecording();
       
       if (isSpeechRecognitionAvailable()) {
         const rec = createSpeechRecognizer();
         if (rec) {
+          rec.onerror = (e: any) => { console.warn("Speech recognition error:", e); };
           rec.onresult = (e: any) => { 
             let t = ""; 
             let c = 0;
@@ -65,31 +229,77 @@ export default function SpeakingPracticePage() {
             setTranscript(t.trim()); 
             transcriptConfRef.current = e.results.length > 0 ? c / e.results.length : 0;
           };
-          rec.start(); recognizerRef.current = rec;
+          try {
+            rec.start();
+            recognizerRef.current = rec;
+          } catch (e) {
+            console.warn("Could not start speech recognition:", e);
+          }
         }
       }
-      timerRef.current = setInterval(() => { setElapsed(e => e + 1); setVolume(analyzerRef.current?.getCurrentVolume() ?? 0); }, 1000);
+      timerRef.current = setInterval(() => { setElapsed(e => e + 1); }, 1000);
+      volTimerRef.current = setInterval(() => {
+        if (analyzerRef.current) {
+          setVolume(analyzerRef.current.getCurrentVolume());
+          setDebugState(analyzerRef.current.getDebugState());
+        }
+      }, 50);
       setStage("recording");
     } catch (err: any) {
-      setError(err.name === "NotAllowedError" ? "Microphone permission is required for speaking practice." : "Could not start recording. Check your microphone and try again.");
+      if (err.name === "NotAllowedError" || err.name === "PermissionDeniedError") {
+        setError("Microphone permission was denied. Please allow microphone access in your browser settings to continue.");
+      } else if (err.name === "NotFoundError" || err.name === "DevicesNotFoundError") {
+        setError("No microphone found. Please connect an audio input device and try again.");
+      } else if (err.name === "NotReadableError" || err.name === "TrackStartError") {
+        setError("Your microphone is currently in use by another application or cannot be accessed.");
+      } else {
+        setError(err.message || "Could not start audio recording. Check your microphone and try again.");
+      }
       setStage("error");
     }
   };
 
   const stopRecording = async () => {
     clearInterval(timerRef.current);
+    if (volTimerRef.current) clearInterval(volTimerRef.current);
     recognizerRef.current?.stop();
-    const { samples, duration, noiseFloor } = analyzerRef.current?.stop() ?? { samples: [], duration: elapsed, noiseFloor: 5 };
+
+    if (!analyzerRef.current) {
+      setError("Audio analyzer was not initialized properly.");
+      setStage("error");
+      return;
+    }
+
+    const { samples, duration, noiseFloor } = analyzerRef.current.stop();
     streamRef.current?.getTracks().forEach(t => t.stop());
-    const audioM = computeAudioMetrics(samples, duration || elapsed, noiseFloor);
+
+    const actualDuration = duration > 0 ? duration : elapsed;
+
+    if (actualDuration < 1.0) {
+      setError("Recording was too short (under 1 second). Please record for at least a few seconds.");
+      setStage("error");
+      return;
+    }
+
+    const maxRms = samples.reduce((m, s) => Math.max(m, s.rms), 0);
+    if (samples.length > 10 && maxRms === 0) {
+      setError("No physical audio signal was received from your microphone. Please verify your microphone is not muted in Windows Settings and that browser permissions are granted.");
+      setStage("error");
+      return;
+    }
+
+    const audioM = computeAudioMetrics(samples, actualDuration, noiseFloor);
     const txM = transcriptRef.current ? computeTranscriptMetrics(transcriptRef.current, audioM.speechDuration ?? 0, transcriptConfRef.current) : null;
     const merged = mergeMetrics(audioM, txM);
     const indicator = computeSpeakingConfidence(merged);
     setMetrics(merged);
     setSci(indicator);
+    if (merged.speechDuration === 0) {
+      setDebugOpen(true);
+    }
     if (uid) {
       setSaving(true);
-      await savePractice(uid, { id: newId(), userId: uid, type: "speaking", questionId: question.id, questionText: question.text, completedAt: new Date().toISOString(), duration: elapsed, metrics: merged, speakingConfidenceIndicator: indicator });
+      await savePractice(uid, { id: newId(), userId: uid, type: "speaking", questionId: question.id, questionText: question.text, completedAt: new Date().toISOString(), duration: Math.round(actualDuration), metrics: merged, speakingConfidenceIndicator: indicator });
       setSaving(false);
     }
     setStage("done");
@@ -145,10 +355,68 @@ export default function SpeakingPracticePage() {
         {stage === "consent" && (
           <div className="card">
             <div className="card-body">
-              <h2 style={{ fontSize: 17, fontWeight: 700, marginBottom: 12 }}>Recording Consent</h2>
-              <p style={{ fontSize: 14, color: "var(--text-2)", lineHeight: 1.7, marginBottom: 20 }}>
-                Your voice will be recorded to calculate audio metrics locally. No recording is stored on a server or shared publicly. You may stop at any time.
+              <h2 style={{ fontSize: 17, fontWeight: 700, marginBottom: 8 }}>Microphone & Recording Setup</h2>
+              <p style={{ fontSize: 13.5, color: "var(--text-2)", lineHeight: 1.6, marginBottom: 16 }}>
+                Your audio will be processed locally in your browser to evaluate speaking pacing and fluency.
               </p>
+
+              {/* Microphone Device Selection */}
+              <div style={{ background: "var(--bg)", borderRadius: 8, padding: 14, marginBottom: 18, border: "1px solid var(--border)" }}>
+                <label className="form-label" style={{ fontSize: 12, fontWeight: 700, marginBottom: 6, display: "block" }}>
+                  Selected Microphone Input:
+                </label>
+                <select
+                  style={{
+                    width: "100%",
+                    padding: "8px 10px",
+                    borderRadius: 6,
+                    border: "1px solid var(--border)",
+                    background: "var(--card-bg, #ffffff)",
+                    color: "var(--text, #0f172a)",
+                    fontSize: 13,
+                    marginBottom: 12,
+                    cursor: "pointer"
+                  }}
+                  value={selectedDeviceId}
+                  onChange={(e) => setSelectedDeviceId(e.target.value)}
+                >
+                  <option value="">System Default Microphone</option>
+                  {devices.map((d, i) => (
+                    <option key={d.deviceId || i} value={d.deviceId}>
+                      {d.label || `Microphone ${i + 1}`}
+                    </option>
+                  ))}
+                </select>
+
+                {/* Live Mic Test Meter */}
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                  <span style={{ fontSize: 12, color: "var(--text-2)" }}>Speak now to test your microphone:</span>
+                  <span style={{
+                    fontSize: 11,
+                    fontWeight: 700,
+                    padding: "2px 8px",
+                    borderRadius: 4,
+                    background: preTestVolume > 15 ? "rgba(34, 197, 94, 0.15)" : "rgba(100, 116, 139, 0.1)",
+                    color: preTestVolume > 15 ? "var(--green)" : "var(--text-3)"
+                  }}>
+                    {preTestVolume > 15 ? "🟢 Sound Detected" : "⏸️ Waiting for voice..."}
+                  </span>
+                </div>
+                <div style={{ height: 10, background: "rgba(100, 116, 139, 0.15)", borderRadius: 5, overflow: "hidden" }}>
+                  <div style={{
+                    height: "100%",
+                    width: `${Math.min(100, preTestVolume)}%`,
+                    background: preTestVolume > 15 ? "var(--green)" : "var(--blue)",
+                    transition: "width 0.08s ease"
+                  }} />
+                </div>
+                {preTestVolume === 0 && (
+                  <div style={{ fontSize: 11.5, color: "var(--text-3)", marginTop: 6 }}>
+                    Tip: If the bar above doesn&apos;t move when you speak, choose another device from the dropdown above or check your Windows microphone volume.
+                  </div>
+                )}
+              </div>
+
               <div style={{ display: "flex", gap: 10 }}>
                 <button className="btn btn-outline" onClick={() => setStage("setup")}>Back</button>
                 <button className="btn btn-primary btn-lg" style={{ flex: 1 }} onClick={startRecording}>Allow & Start Recording</button>
@@ -180,11 +448,72 @@ export default function SpeakingPracticePage() {
                 <div className="rec-indicator"><div className="rec-dot" /> Recording</div>
                 <div style={{ fontSize: 28, fontWeight: 800, fontVariantNumeric: "tabular-nums" }}>{fmt(elapsed)}</div>
               </div>
-              <div style={{ height: 44, background: "var(--bg)", borderRadius: 8, display: "flex", alignItems: "center", padding: "0 8px", gap: 2, marginBottom: 16 }}>
+
+              {/* Real-time Voice Activity Detection Live Status */}
+              <div style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                padding: "10px 14px",
+                background: debugState?.isSpeechActive ? "rgba(34, 197, 94, 0.12)" : "rgba(100, 116, 139, 0.08)",
+                border: debugState?.isSpeechActive ? "1px solid rgba(34, 197, 94, 0.4)" : "1px solid var(--border)",
+                borderRadius: 8,
+                marginBottom: 12,
+                transition: "all 0.15s ease"
+              }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                  <div style={{
+                    width: 12,
+                    height: 12,
+                    borderRadius: "50%",
+                    background: debugState?.isSpeechActive ? "var(--green)" : "var(--text-3)",
+                    boxShadow: debugState?.isSpeechActive ? "0 0 10px rgba(34, 197, 94, 0.8)" : "none",
+                    transition: "all 0.15s ease"
+                  }} />
+                  <span style={{
+                    fontSize: 14,
+                    fontWeight: 700,
+                    color: debugState?.isSpeechActive ? "var(--green)" : "var(--text-2)"
+                  }}>
+                    {debugState?.isSpeechActive ? "🟢 SPEAKING DETECTED" : "⏸️ PAUSE / SILENCE"}
+                  </span>
+                </div>
+                <div style={{ fontSize: 13, color: "var(--text-2)" }}>
+                  Detected Speech: <strong style={{ color: "var(--green)", fontSize: 15 }}>{debugState ? debugState.speechDuration.toFixed(1) : "0.0"}s</strong>
+                </div>
+              </div>
+
+              {/* Real-time Microphone Input Level */}
+              <div style={{ marginBottom: 14 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: "var(--text-3)", marginBottom: 4 }}>
+                  <span>Microphone Energy</span>
+                  <span>{debugState ? `RMS: ${debugState.currentRms.toFixed(4)} · Threshold: ${debugState.speechThreshold.toFixed(4)}` : ""}</span>
+                </div>
+                <div style={{ height: 8, background: "var(--bg)", borderRadius: 4, overflow: "hidden" }}>
+                  <div style={{
+                    height: "100%",
+                    width: `${Math.min(100, Math.round((volume / 255) * 100))}%`,
+                    background: debugState?.isSpeechActive ? "var(--green)" : "var(--blue-light)",
+                    transition: "width 0.08s ease"
+                  }} />
+                </div>
+              </div>
+
+              <div style={{ height: 44, background: "var(--bg)", borderRadius: 8, display: "flex", alignItems: "center", padding: "0 8px", gap: 2, marginBottom: 12 }}>
                 {Array.from({ length: 22 }).map((_, i) => (
-                  <div key={i} style={{ width: 5, borderRadius: 2, background: "var(--blue-light)", height: `${Math.max(4, (volume / 255) * 36 * (0.4 + Math.random() * 0.6))}px`, transition: "height 0.15s" }} />
+                  <div key={i} style={{ width: 5, borderRadius: 2, background: debugState?.isSpeechActive ? "var(--green)" : "var(--blue-light)", height: `${Math.max(4, (volume / 255) * 36 * (0.4 + Math.random() * 0.6))}px`, transition: "height 0.15s" }} />
                 ))}
               </div>
+              <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 12 }}>
+                <button
+                  type="button"
+                  onClick={() => setDebugOpen(!debugOpen)}
+                  style={{ background: "none", border: "none", color: "var(--text-3)", fontSize: 11, cursor: "pointer" }}
+                >
+                  {debugOpen ? "Hide Diagnostics ▴" : "⚙️ VAD Diagnostics ▾"}
+                </button>
+              </div>
+              {debugOpen && <div style={{ marginBottom: 16 }}><VadDebugPanel debug={debugState} /></div>}
               {transcript && (
                 <div style={{ background: "var(--bg)", borderRadius: 8, padding: 12, marginBottom: 16, fontSize: 13, color: "var(--text-2)", lineHeight: 1.6, maxHeight: 80, overflow: "auto" }}>
                   <span style={{ fontSize: 11, fontWeight: 700, color: "var(--text-3)", textTransform: "uppercase", letterSpacing: "0.05em" }}>Live transcript · </span>
@@ -200,10 +529,31 @@ export default function SpeakingPracticePage() {
 
         {/* Error */}
         {stage === "error" && (
-          <div className="card"><div className="card-body">
-            <div className="alert alert-danger" style={{ marginBottom: 16 }}><span>{error}</span></div>
-            <button className="btn btn-outline" onClick={() => setStage("setup")}>← Back</button>
-          </div></div>
+          <div className="card">
+            <div className="card-body">
+              <div className="alert alert-danger" style={{ marginBottom: 16 }}>
+                <span>{error}</span>
+              </div>
+
+              <div style={{ background: "var(--bg)", borderRadius: 8, padding: 14, marginBottom: 20, fontSize: 13, lineHeight: 1.7, color: "var(--text-2)" }}>
+                <div style={{ fontWeight: 700, color: "var(--text)", marginBottom: 8 }}>Quick Troubleshooting Checklist:</div>
+                <ul style={{ margin: 0, paddingLeft: 18, display: "flex", flexDirection: "column", gap: 6 }}>
+                  <li><strong>Hardware Mute:</strong> Check your laptop keyboard for a microphone key (e.g. <code>F4</code> on HP/Lenovo) and ensure the orange/amber mute light is off.</li>
+                  <li><strong>Windows Input Volume:</strong> Open <em>Windows Settings &gt; System &gt; Sound</em>, scroll to <em>Input</em>, and verify your microphone volume slider is at <strong>80%–100%</strong>.</li>
+                  <li><strong>Select Physical Microphone:</strong> Click the button below to test and choose your <strong>Intel® Smart Sound Digital Microphones</strong> or <strong>Realtek Audio</strong> device instead of a virtual device.</li>
+                </ul>
+              </div>
+
+              <div style={{ display: "flex", gap: 10 }}>
+                <button className="btn btn-primary" style={{ flex: 1 }} onClick={() => setStage("consent")}>
+                  Select &amp; Test Microphone →
+                </button>
+                <button className="btn btn-outline" onClick={() => setStage("setup")}>
+                  ← Back to Questions
+                </button>
+              </div>
+            </div>
+          </div>
         )}
 
         {/* Done */}
@@ -215,8 +565,29 @@ export default function SpeakingPracticePage() {
                 {saving && <span className="spinner" />}
               </div>
               <div className="card-body">
-                {/* SCI score */}
-                {sci !== null ? (
+                {/* 3 Distinct Speech States */}
+                {metrics.speechDuration === 0 || metrics.speechState === "no_speech" ? (
+                  <div style={{ padding: "20px", background: "rgba(239,68,68,0.08)", borderRadius: 8, marginBottom: 20, textAlign: "center", border: "1px solid rgba(239,68,68,0.2)" }}>
+                    <h3 style={{ fontSize: 18, fontWeight: 700, color: "var(--red)", marginBottom: 8 }}>NO SPEECH DETECTED</h3>
+                    <p style={{ fontSize: 14, color: "var(--text-2)", marginBottom: 12 }}>
+                      Silence was detected throughout the recording ({metrics.silenceDuration.toFixed(1)}s). Please verify your microphone is unmuted and speak clearly into your device.
+                    </p>
+                    <div className="label-cap" style={{ color: "var(--text-3)" }}>Speaking Performance Indicator: Not Available</div>
+                    <button className="btn btn-outline" style={{ marginTop: 12 }} onClick={reset}>Record Again</button>
+                  </div>
+                ) : metrics.speechDuration < 3.0 || metrics.speechState === "insufficient_speech" || sci === null ? (
+                  <div style={{ padding: "20px", background: "var(--amber-bg)", borderRadius: 8, marginBottom: 20, textAlign: "center", border: "1px solid var(--amber-border)" }}>
+                    <h3 style={{ fontSize: 18, fontWeight: 700, color: "var(--amber)", marginBottom: 8 }}>INSUFFICIENT SPEECH DATA</h3>
+                    <p style={{ fontSize: 14, color: "var(--text-2)", marginBottom: 6 }}>
+                      Speech was detected ({metrics.speechDuration.toFixed(1)}s), but the sample was too short for a reliable Speaking Performance score. A minimum of 3 seconds of speech is required.
+                    </p>
+                    <div style={{ fontSize: 13, color: "var(--text-3)", marginBottom: 12, fontStyle: "italic" }}>
+                      Tip: Please speak in full sentences to generate reliable speaking performance analytics.
+                    </div>
+                    <div className="label-cap" style={{ color: "var(--text-3)" }}>Speaking Performance Indicator: N/A (&lt; 3.0s speech)</div>
+                    <button className="btn btn-outline" style={{ marginTop: 12 }} onClick={reset}>Record Again</button>
+                  </div>
+                ) : (
                   <div style={{ display: "flex", alignItems: "center", gap: 20, padding: "16px 0 20px", borderBottom: "1px solid var(--border)", marginBottom: 20 }}>
                     <div style={{ textAlign: "center", minWidth: 100 }}>
                       <div style={{ fontSize: 54, fontWeight: 800, color: sciColor(sci), lineHeight: 1 }}>{sci}<span style={{ fontSize: 22, color: "var(--text-3)" }}>%</span></div>
@@ -229,13 +600,6 @@ export default function SpeakingPracticePage() {
                       </div>
                       <p style={{ fontSize: 13, color: "var(--text-2)", lineHeight: 1.6 }}>{sciExplain(sci, metrics)}</p>
                     </div>
-                  </div>
-                ) : (
-                  <div style={{ padding: "20px", background: "var(--amber-bg)", borderRadius: 8, marginBottom: 20, textAlign: "center", border: "1px solid var(--amber-border)" }}>
-                    <h3 style={{ fontSize: 18, fontWeight: 700, color: "var(--amber)", marginBottom: 8 }}>NO SPEECH DETECTED</h3>
-                    <p style={{ fontSize: 14, color: "var(--text-2)", marginBottom: 12 }}>We couldn't detect enough spoken audio to calculate a reliable speaking analysis.</p>
-                    <div className="label-cap" style={{ color: "var(--text-3)" }}>Speaking Performance Indicator: Not Available</div>
-                    <button className="btn btn-outline" style={{ marginTop: 12 }} onClick={reset}>Record Again</button>
                   </div>
                 )}
 
@@ -257,11 +621,22 @@ export default function SpeakingPracticePage() {
                 {/* Audio measurements */}
                 <div className="label-cap" style={{ marginBottom: 10 }}>Measured Audio Timing</div>
                 <div className="grid-2" style={{ gap: 12 }}>
-                  <MetricRow label="Total Duration" value={`${metrics.totalDuration.toFixed(0)}s`} />
-                  <MetricRow label="Speech Duration" value={`${metrics.speechDuration.toFixed(0)}s`} />
-                  <MetricRow label="Silence Duration" value={`${metrics.silenceDuration.toFixed(0)}s`} />
+                  <MetricRow label="Total Duration" value={`${metrics.totalDuration.toFixed(1)}s`} />
+                  <MetricRow label="Speech Duration" value={`${metrics.speechDuration.toFixed(1)}s`} />
+                  <MetricRow label="Silence Duration" value={`${metrics.silenceDuration.toFixed(1)}s`} />
                   <MetricRow label="Speech / Total Ratio" value={`${(metrics.speechToSilenceRatio * 100).toFixed(0)}%`} highlight={metrics.speechToSilenceRatio >= 0.65 ? "ok" : "warn"} />
                 </div>
+
+                <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 14 }}>
+                  <button
+                    type="button"
+                    onClick={() => setDebugOpen(!debugOpen)}
+                    style={{ background: "none", border: "none", color: "var(--blue)", fontSize: 12, cursor: "pointer" }}
+                  >
+                    {debugOpen ? "Hide Audio Diagnostics ▴" : "⚙️ View Audio Diagnostics ▾"}
+                  </button>
+                </div>
+                {debugOpen && <VadDebugPanel debug={debugState} />}
 
                 {/* Filler breakdown */}
                 {metrics.fillerWords && metrics.fillerWords.length > 0 && (
